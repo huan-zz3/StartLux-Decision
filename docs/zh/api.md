@@ -187,7 +187,8 @@ AutoThink 模型在 4,096 个 token 时得 88.6，512 时得 80.4，256 时得 6
 | 429 | 服务端已达到 `--max-inflight` 个决策请求；立即返回并带 `Retry-After: 1` |
 | 422 | 请求体不是 JSON 或不是对象；某个控制项取值不合法（请求级或选择题上的 `allow_none` 不是 true 或 false 也算）；某个问题无法渲染（缺少 instructions、11 个 score 等级、重复的 id 等）；Instant 模型被要求思考；`images` 无法读取、图片数量超过上限、`<image>` 标记与图片不匹配，或在只读文本的引擎/模型目录上提供了图片；引擎拒绝某个问题（提示超过其上下文） |
 | 404, 405 | 未知路径或方法 |
-| 502 | 引擎失败或无法连接（每次调用试四次） |
+| 502 | 引擎失败或无法连接（每次调用试四次）；在 llama.cpp 进程池上，是没有存活的子进程，或每个存活的子进程都调用失败 |
+| 504 | 在 llama.cpp 进程池上，请求超过了 `LLAMACPP_SERVE_TIMEOUT_S`；返回时带 `Retry-After: 1` |
 
 401 或 422 是最终结果；429 或 502 可以重试。请求里的 `model` 字段会被接受并忽略；响应中的 `model` 是服务端的
 名字。
@@ -234,6 +235,18 @@ AutoThink 提供。只为一次读出训练的因果（causal）模型目录可�
 状态、模型名与类型（`instant`、`auto_think` 或 `v1`）、服务端是否读取图片、提示注意力（prompt attention）、
 引擎及其设置、默认控制项、请求可要求的最大思考预算，以及用于空间检查的上下文长度。带 API keys 的服务端
 对没有合法 key 的请求只返回状态、模型名和类型，以便其引擎的地址和设置保持私密。
+
+## GET /pool/status
+
+仅在服务端运行 llama.cpp 进程池时存在（[engines.md](engines.md#llamacpp-process-pool)）。它是子进程的只读视图，而且——与 `/health` 不同——配置了 API keys 时**不是**公开的：它会暴露端口、PID 和显存，因此和除 `/health` 之外的每条路由一样返回 401。
+
+```json
+{"quant": "Q8_0", "ctx": 16384, "size": 10, "live": 9, "growth_stopped": "vram",
+ "vram_free_mb": 812, "lane_moves": 2,
+ "processes": [{"port": 18081, "pid": 4242, "state": "live", "suspect": false, "restarts": 0, "uptime_s": 512}]}
+```
+
+`size` 是启动了多少个子进程，`live` 是现在有多少个**可用**：某个子进程在调用失败之后、还没通过后台探针之前属于可疑（suspect），它保持 `state: "live"`（进程还活着），但带有 `"suspect": true`，且不计入 `live`，因为请求会绕开它。`growth_stopped` 是增长结束的原因（`"vram"`、`"start failed"`、`"port busy"`，或因达到上限、或池仍在增长而为 `null`）。`state` 为 `live`、`restarting` 或 `failed`。`lane_moves` 统计的是失败后被移到另一个子进程上的调用次数，不是问题数。该文档中的任何内容都不会改变池的状态；`vram_free_mb` 是每个请求一次 `nvidia-smi` 查询。
 
 ## Python
 

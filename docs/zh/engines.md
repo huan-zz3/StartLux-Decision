@@ -1,4 +1,5 @@
 > 译自 [../engines.md](../engines.md)（commit 9ba65e2）。两者不一致时，以英文原版为准。
+> 「llama.cpp 进程池」一节译自当前英文原版，其余内容仍对应 commit 9ba65e2。
 
 # 引擎
 
@@ -97,6 +98,27 @@ PyTorch 上的进程内参考实现（`--backend transformers`，extra `[transfo
 **带图片的 Instant 文件夹。** 一条提示的文本和图像嵌入必须在一个微批次中以非因果注意力读取。使用模式 `server`（对带 patch 0003 的服务端 `auto` 会选它；其他情况请设置 `STARTLUX_LLAMACPP_BIDIR=server`），配合非因果 GGUF 和 `--parallel 1 --ctx-checkpoints 0 -b N -ub N`，N 至少为最长提示（含其图像 token）的长度。按请求的模式（`request`，patch 0001）不覆盖图片，会被 422 拒绝。原生 b11549 会把这样的提示拆成三个微批次（文本、图像、文本）：于是在 32 个图片问题上，4B Instant 的 Q8_0 读出与 BF16 平均相差 0.022（最大 0.22），而使用 `patches/llama.cpp/0003-server-mtmd-prompt-whole-on-non-causal-context.patch` 后相差 0.0055（最大 0.06）。打过补丁的服务端会在 `/props`（`mtmd_prompt_whole_when_non_causal`）中说明这一点；当带图片的 Instant 文件夹在没有该补丁的情况下被服务时，后端会给出警告，并在 `/health` 中报告 `image_prompt: split (stock server)`。
 
 在一块 H200 上对照 vLLM BF16 测得（823 个问题）：BF16 GGUF 的 top-1 一致率为 99.5 到 100%（两次 vLLM 运行：99.9%），Q8_0 为 99.4 到 99.6%，Q4_K_M 为 97.0 到 99.2%。在 DecideBench 上，4B Instant 模型作为 Q8_0 损失 0.6 分，Q4_K_M 损失 3.1 分，使用默认设置的原生服务端损失 7.7 分，提示以因果方式读取时损失 26 分（[benchmarks.md](benchmarks.md)）。llama.cpp 回答短的 Instant 请求比 vLLM 快，长的请求最多慢三倍，因为它把请求中的双向提示逐条求值。
+
+## llama.cpp 进程池
+
+`--backend llamacpp-pool` 在一块 GPU 上用 N 个 `llama-server` 子进程服务一个 Instant 文件夹。每个子进程都以 `--parallel 1` 运行，因为 Instant 的读取需要整条提示在一个微批次、一个槽位里完成，所以吞吐来自进程数量，而不是单个进程内部的批处理。业务进程是父进程，也是运维唯一需要启动的东西：它读取自己的 `.env`，自己拉起子进程，并在退出时把它们停掉。没有单独的启动器命令，不需要第二个终端，其他任何东西都不读 `.env`。
+
+```bash
+python -m startlux_decide serve      # with .env naming BACKEND=llamacpp-pool, MODEL_DIR and the LLAMACPP_* keys
+```
+
+完整方案、每个 `.env` 键和失败矩阵都在 [llamacpp_pool.md](llamacpp_pool.md) 中；仓库根目录的 `.env.example` 带着这些键和本机的路径。简言之：
+
+* **增长。** 一次一个子进程。子进程就绪后，按 PID 测量它自己占用的显存（`nvidia-smi --query-compute-apps`），只要 `free − LLAMACPP_VRAM_RESERVE_MB` 仍至少为已测得最大占用的 1.2 倍，就再启动一个子进程。增长在该条件不满足、达到 `LLAMACPP_MAX_PROCS`、或某次启动失败时停止——失败的启动会记录它看起来像 CUDA OOM（`"vram"`）还是别的原因（参数写错、端口被占），这样配置缺陷就不会被伪装成显存已满。第一个子进程失败是致命的：路径、构建或端口不对时，绝不能以单进程池的形式提供服务。
+* **就绪检查是一道门禁，不只是 `/health`。** `/props` 必须报告视觉模态、等于 `LLAMACPP_CTX` 的 `n_ctx`、媒体标记，以及 `mtmd_prompt_whole_when_non_causal`——即 patch 0003。没有最后这个字段，图片提示会被拆成多个微批次读取并静默损失准确率，因此这样的子进程会在启动时被拒绝，而不是只给一个警告。
+* **路由。** `lane()` 给每个问题分配一个子进程（按问题轮转），该问题的每次调用都留在那里。以 `BackendError` 失败的调用会依次在每一个其他存活子进程上再试一次；该问题随后钉在作答的那个子进程上。422 从不迁移，因为另一个子进程也会以相同方式拒绝同一条提示。这套做法只在 Instant 文件夹从不生成的前提下成立：每次调用都是无状态、确定性的读出。没有存活的子进程时返回 502。
+* **监控。** 每秒一拍轮询每个子进程；已退出的子进程会按 `LLAMACPP_BACKOFF_S`（默认 1、2、4 秒）重启，并重新过同一道就绪门禁，连续失败 `LLAMACPP_RESTART_LIMIT` 次后就不再拉起。超时（或返回 5xx）但没有退出的子进程会被标记为可疑，立即退出轮转，只有一次很小的后台读出通过后才回归——`/health` 看不出卡死的 `--parallel 1` 槽位，它仍然会返回 200。探针每隔 `LLAMACPP_PROBE_INTERVAL_S`（默认 15；`0` 表示关闭）运行一次。
+* **超时。** `LLAMACPP_REQUEST_TIMEOUT_S` 是单次引擎调用（每个子进程）；`LLAMACPP_SERVE_TIMEOUT_S` 约束整个请求，超时返回 504 并带 `Retry-After: 1`。池没有队列，也没有并发上限。
+* **可观测性。** `GET /pool/status` 报告 `quant`、`ctx`、`size`、`live`、`growth_stopped`、`vram_free_mb`、`lane_moves`，以及每个子进程一条记录（port、pid、state、suspect、restarts、uptime）。`live` 统计的是**可用**的子进程：可疑的子进程——调用在它上面失败过、还在等探针——保持 `state: "live"` 但不计入，卡死的子进程就是这样显现的。配置了 API keys 时该端点需要 API key，这一点与 `/health` 不同。
+
+**在目标机器上测得**（T10，15 GB，`LLAMACPP_VRAM_RESERVE_MB=1024`）：16K 上下文对 Q8_0（每个 2,944 MiB）和 Q4_K_M（每个 2,676 MiB）都能装下 4 个子进程；8K 上下文分别能装下 6 个和 8 个——吃掉显存的是 16K 的计算缓冲，而不是权重。4 个子进程的池在总体 prefill 速度上和一个子进程差不多（瓶颈在 GPU），所以池的收益是隔离和故障路由，而不是裸吞吐。`/pool/status` 报告实际启动了什么；具体数字和故障注入见 [llamacpp_pool.md](llamacpp_pool.md) §18。
+
+子进程拿到的正是 [deployment.md](deployment.md) 里的参数，再加上池自己的 `--host 127.0.0.1 --port <n>`、`-ngl 999 --no-webui --no-slots`；`CUDA_VISIBLE_DEVICES` 来自 `LLAMACPP_GPU`，`STARTLUX_LLAMACPP_BIDIR=server` 来自池的配置。池启动前就在应答的端口绝不会被使用：残留的 `llama-server` 可能正在服务另一个模型或上下文，因此第一个子进程会中止，之后再起的子进程会让增长停止。
 
 ## MLX
 
