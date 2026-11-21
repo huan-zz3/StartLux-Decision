@@ -1,5 +1,7 @@
 # API
 
+Chinese translation: [zh/api.md](zh/api.md).
+
 The server speaks the TypeSafe `/v1/systemone` format, so TypeSafe clients work against it. `POST /v1/decisions` is the
 same API under OpenRouter's name. Every question of a request runs as its own task: a question that thinks does not hold
 up the others, and many requests can be in flight. Serving publicly (API keys, HTTPS, early 429s, the OpenRouter models
@@ -194,7 +196,8 @@ Every response carries `x-request-id` (the client's own when it sent a valid one
 | 429 | the server is at `--max-inflight` decision requests; answered at once with `Retry-After: 1` |
 | 422 | the body is not JSON or not an object; a control has a bad value (also `allow_none` that is not true or false, on the request or on a choice question); a question cannot be rendered (no instructions, 11 score levels, duplicate ids, ...); an Instant model is asked to think; `images` that cannot be read, more images than allowed, `<image>` marks that do not match the images, or images on an engine or folder that reads text only; the engine refuses a question (prompt longer than its context) |
 | 404, 405 | unknown path or method |
-| 502 | the engine failed or could not be reached (four tries per call) |
+| 502 | the engine failed or could not be reached (four tries per call); on the llama.cpp pool, no live child or every live child failed the call |
+| 504 | on the llama.cpp pool, the request ran past `LLAMACPP_SERVE_TIMEOUT_S`; answered with `Retry-After: 1` |
 
 A 401 or 422 is final; a 429 or 502 may be retried. A `model` field in the request is accepted and ignored; the
 response's `model` is the server's name.
@@ -243,6 +246,25 @@ engine and its settings, the default controls, the largest think budget a reques
 used for the room check. A server with
 API keys returns only the status, model name and kind to a request without a valid key, so that the addresses and
 settings of its engines stay private.
+
+## GET /pool/status
+
+Only present when the server runs the llama.cpp process pool ([engines.md](engines.md#llamacpp-process-pool)). A
+read-only view of the children, and — unlike `/health` — **not** public when API keys are configured: it names ports,
+PIDs and VRAM, so it answers 401 like every other route but `/health`.
+
+```json
+{"quant": "Q8_0", "ctx": 16384, "size": 10, "live": 9, "growth_stopped": "vram",
+ "vram_free_mb": 812, "lane_moves": 2,
+ "processes": [{"port": 18081, "pid": 4242, "state": "live", "suspect": false, "restarts": 0, "uptime_s": 512}]}
+```
+
+`size` is how many children were started and `live` how many are **usable** now — a child that answered a call with a
+failure and has not passed its background probe yet is suspect: it stays `state: "live"` (the process is alive) but
+carries `"suspect": true` and is not counted in `live`, because requests are routed around it. `growth_stopped` is why
+growth ended (`"vram"`, `"start failed"`, `"port busy"`, or `null` when the cap or a still-growing pool ended it).
+`state` is `live`, `restarting` or `failed`. `lane_moves` counts calls that were moved to another child after a
+failure, not questions. Nothing in the document changes the pool; `vram_free_mb` is one `nvidia-smi` query per request.
 
 ## Python
 

@@ -1,5 +1,7 @@
 # Engines
 
+Chinese translation: [zh/engines.md](zh/engines.md).
+
 Every engine implements two primitives (`startlux_decide/backends/base.py`):
 
 * `readout(prompt, letter_ids)`: one forward pass, the log-probabilities of the option letters as the next token;
@@ -193,6 +195,60 @@ Q8_0 99.4 to 99.6%, Q4_K_M 97.0 to 99.2%. On DecideBench the 4B Instant model lo
 7.7 on a stock server with default settings and 26 when its prompt is read causally ([benchmarks.md](benchmarks.md)).
 llama.cpp answers short Instant requests faster than vLLM and long ones up to three times more slowly, because it
 evaluates the bidirectional prompts of a request one at a time.
+
+## llama.cpp process pool
+
+`--backend llamacpp-pool` serves one Instant folder from N `llama-server` children on one GPU. Each child runs
+`--parallel 1`, because the Instant reading needs the whole prompt in one micro-batch and one slot, so throughput comes
+from the number of processes rather than from batching inside one. The business process is the parent and the only
+thing an operator starts: it reads its `.env`, spawns the children itself, and stops them on exit. There is no separate
+launcher command, no second terminal, and nothing else reads `.env`.
+
+```bash
+python -m startlux_decide serve      # with .env naming BACKEND=llamacpp-pool, MODEL_DIR and the LLAMACPP_* keys
+```
+
+The full plan, every `.env` key and the failure matrix are in [llamacpp_pool.md](llamacpp_pool.md); `.env.example` in
+the repository root carries the keys with this machine's paths. In short:
+
+* **Growth.** One child at a time. After a child is ready its own VRAM is measured by PID
+  (`nvidia-smi --query-compute-apps`), and a further child is started while `free − LLAMACPP_VRAM_RESERVE_MB` is still
+  at least 1.2 × the largest measured cost. Growth stops when that fails, when `LLAMACPP_MAX_PROCS` is reached, or
+  when a start fails — and a failed start records whether it looked like a CUDA OOM (`"vram"`) or something else
+  (a bad flag, a busy port), so a configuration defect is not disguised as a full card. The first child failing is
+  fatal: a wrong path, build or port must not be served as a one-process pool.
+* **Readiness is a gate, not just `/health`.** `/props` must report the vision modality, `n_ctx` equal to
+  `LLAMACPP_CTX`, a media marker, and `mtmd_prompt_whole_when_non_causal` — patch 0003. Without the last field an
+  image prompt would be read in separate micro-batches and silently cost accuracy, so such a child is refused at
+  startup instead of warned about.
+* **Routing.** `lane()` gives each question one child (round robin over questions), and every call of that question
+  stays there. A call that fails with `BackendError` moves once to every other live child in turn; the question stays
+  pinned to the child that answered. A 422 is never moved, because another child would refuse the same prompt
+  identically. This is sound only because Instant folders never generate: every call is a stateless, deterministic
+  read-out. No live child is a 502.
+* **Supervision.** One tick per second polls every child; an exited child is restarted with `LLAMACPP_BACKOFF_S`
+  (default 1, 2, 4 s) and the same readiness gate, and is left down after `LLAMACPP_RESTART_LIMIT` consecutive
+  failures. A child that timed out (or answered 5xx) without exiting is marked suspect, leaves the round robin at
+  once, and returns only when a tiny background read-out passes — `/health` cannot see a wedged `--parallel 1` slot,
+  which still answers 200. The probe runs every `LLAMACPP_PROBE_INTERVAL_S` (default 15; `0` disables it).
+* **Timeouts.** `LLAMACPP_REQUEST_TIMEOUT_S` is one engine call (per child); `LLAMACPP_SERVE_TIMEOUT_S` bounds the
+  whole request and answers 504 with `Retry-After: 1`. The pool has no queue and no in-flight cap.
+* **Observability.** `GET /pool/status` reports `quant`, `ctx`, `size`, `live`, `growth_stopped`, `vram_free_mb`,
+  `lane_moves` and one entry per child (port, pid, state, suspect, restarts, uptime). `live` counts the *usable*
+  children: a suspect child — one a call failed on, still waiting for its probe — keeps `state: "live"` but is not
+  counted, which is how a wedged child shows up. The endpoint needs the API key when keys are configured, unlike
+  `/health`.
+
+**Measured on the target machine** (T10, 15 GB, `LLAMACPP_VRAM_RESERVE_MB=1024`): 16K context fits 4 children for both
+Q8_0 (2,944 MiB each) and Q4_K_M (2,676 MiB); 8K context fits 6 and 8 respectively — the 16K compute buffer, not the
+weights, is what costs. A pool of four prefills about as fast in aggregate as one child (the GPU is the bottleneck), so
+the pool's benefit is isolation and fault routing rather than raw throughput. `/pool/status` reports what actually
+started; the numbers and the failure injections are in [llamacpp_pool.md](llamacpp_pool.md) §18.
+
+The children get exactly the flags of [deployment.md](deployment.md) plus the pool's `--host 127.0.0.1 --port <n>`,
+`-ngl 999 --no-webui --no-slots`; `CUDA_VISIBLE_DEVICES` comes from `LLAMACPP_GPU` and `STARTLUX_LLAMACPP_BIDIR=server`
+from the pool's configuration. A port that already answers before the pool starts is never used: a leftover
+`llama-server` may serve another model or context, so the first child aborts and a later one stops growth.
 
 ## MLX
 

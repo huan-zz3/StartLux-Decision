@@ -10,7 +10,8 @@ StartLux-Decision 的推理引擎与 HTTP 服务端（Python 包 `startlux-decid
 - `finetune/finetune_lora.py` — **v1.1 Instant**（prompt 双向）的 LoRA 微调脚本，支持文本和 base64/data URI 图片（视觉塔冻结，只训练文本解码器），输出 `adapter/` + `merged/`，可选 `--calibrate`。它不属于打包范围；v1 的因果训练器仍在 `v1/finetune/`，两者不要混用。
 - `startlux_decide/pipeline.py` 是核心：每个问题一个 asyncio task（问题之间不互相等 thought）；>26 选项先做 knock-out 分组；first read-out → AutoThink gate → 生成 thought（流式或分块，带循环检测）→ second read-out 与原概率按 `mix` 混合。
 - `startlux_decide/backends/base.py` 定义引擎契约：`readout` + `generate`（AutoThink 才用），可选 `generate_stream`、`prefill`（前缀缓存共享长 state）、`reads_images`。新增引擎实现这个接口，并让 `backends/__init__.py` 与 `cli.py --backend` 同时认识它。
-- `server.py` / `serving.py` 提供 `/v1/systemone`（别名 `/v1/decisions`）、`/v1/models`、`/health`、`/openrouter/models`。
+- `server.py` / `serving.py` 提供 `/v1/systemone`（别名 `/v1/decisions`）、`/v1/models`、`/health`、`/openrouter/models`；`llamacpp-pool` 运行时另加只读 `GET /pool/status`，决策请求超过 `LLAMACPP_SERVE_TIMEOUT_S` 时回 504 + `Retry-After`。
+- `startlux_decide/llamacpp_pool/` — 单卡 llama.cpp **进程池**（`--backend llamacpp-pool`）：业务进程是父进程，读配置、自己拉起 N 个 `llama-server`（每个 `--parallel 1`）、按显存逐台增长、退出时全部停掉。`config.py`（`.env` 解析 + 校验，`load_config` 纯函数）、`plan.py`（增长规则与子进程 argv，纯函数）、`runner.py`（子进程、`/health`+`/props` 就绪门禁、退避重启、suspect 探针）、`backend.py`（`Backend` 实现：`lane()` 按问题轮转，调用失败在存活子进程间至多各试一次并钉住新进程）、`status.py`（`/pool/status` 字典）。设计文档见 `docs/llamacpp_pool.md`，配置模板 `.env.example`。
 - `vllm_plugin.py`（约 860 行）是 vLLM 通用插件，给 Instant 模型做 prompt 双向注意力；由 `STARTLUX_PREFIX_BIDIR=1` 门控，版本白名单为 vLLM 0.19.1 / 0.31.0，其他版本需 `STARTLUX_PREFIX_BIDIR_ALLOW_VERSION=1` 并重跑 fp32 校验。
 
 ## 命令
@@ -18,7 +19,8 @@ StartLux-Decision 的推理引擎与 HTTP 服务端（Python 包 `startlux-decid
 ```bash
 pip install -e '.[vllm]'          # 开发/服务；核心依赖只有 aiohttp + transformers
 pip install -e '.[finetune]'      # v1.1 Instant 微调：torch + transformers 5.8 + peft + Pillow/torchvision + 快速线性注意力核
-python3 -m unittest -v            # 全量测试（~270 tests / ~73 s，stdlib 即可跑，缺可选依赖的用例 skip）
+python -m startlux_decide serve   # 前台服务；读 --config（默认 .env），llamacpp-pool 时自己拉起并监管子进程
+python3 -m unittest -v            # 全量测试（~380 tests / ~80 s，stdlib 即可跑，缺可选依赖的用例 skip）
 python3 -m unittest -q tests.test_controls tests.test_readout          # 单个/多个文件
 python3 -m unittest -q tests.test_finetune                             # 微调脚本的数据/分桶/温度单测；tiny 模型用例缺依赖时 skip
 python3 -m unittest -q tests.test_golden.GoldenTest.test_against_release_proxy   # 黄金测试，单跑约 33 s
@@ -41,6 +43,9 @@ python finetune/finetune_lora.py --model models/StartLux-Decision-v1.1-0.8B-Inst
 - **Instant 微调必须双向**：`finetune/finetune_lora.py` 的训练前向走 `bidirectional.text_forward(..., causal=False)`；只调用 `bidirectional.enable()` 不够，`body(...)` 仍是 causal。v1 的因果训练器不要拿来跑 Instant。
 - **图片训练走 serving 同一条路**：图片样本单条 forward，`load_media` → `processor` → `inner.get_image_features` / `get_placeholder_mask` / `get_rope_index` → `bidirectional.text_forward(inputs_embeds=..., position_ids=...)`；视觉塔冻结，LoRA 只挂文本解码器。
 - **改动准确率/延迟**：用 `startlux-decide eval` / `bench` 在相同硬件上给出改前改后数字。
+- **进程池不复制协议**：`llamacpp_pool/backend.py` 组合 `LlamaCppBackend`（每个子进程一个），只管选路、超时与迁移；不要改 `backends/llamacpp.py`，也不要把 logit bias / `post_sampling_probs` / 图片 prompt 对象抄第二份。池的“调用失败就换子进程”只在 Instant（不生成 thought、读数无状态）下成立。
+- **池的 `.env` 是唯一配置源**：只有业务进程读它，子进程收 argv + 环境变量；优先级统一为 命令行 > `.env` > 内置默认，`LLAMACPP_*` 只在 `llamacpp-pool` 分支里校验（`load_config`），不要再加第二个读取者。`.env` 已 gitignore，`.env.example` 提交。
+- **patch 0003 是硬门禁**：就绪检查要求 `/props` 报 `mtmd_prompt_whole_when_non_causal`，缺了直接启动失败（图片会被拆成多个 micro-batch，静默掉点）。
 
 ## 测试机制
 
@@ -53,6 +58,7 @@ python finetune/finetune_lora.py --model models/StartLux-Decision-v1.1-0.8B-Inst
 - 每个模块顶部的大段 docstring 就是设计文档（行为、边界、失败模式、环境变量），`pipeline.py`、`backends/*.py`、`vllm_plugin.py` 尤其如此。**改行为必须同步改对应 docstring**；面向用户的部分同步 `docs/*.md` 与 `CHANGELOG.md`。
 - 注释解释"为什么"而不是"做了什么"，常见语气是记录被否决的方案与踩过的坑；保持这种密度。
 - 沿用周围代码风格（英文注释/文档、约 120 列、少抽象）；README 里的控制项表格与 `docs/api.md` 需保持一致。
+- **例外：`.env.example` 的注释用中文**，每个键上方各有一段说明（做什么、怎么取值、以及实测数字），因为它是运维直接编辑的文件；键名、值、路径和变量名保持原样，注释必须独占一行（解析器不会剥掉行内 `#`）。
 
 ## 环境变量速查
 

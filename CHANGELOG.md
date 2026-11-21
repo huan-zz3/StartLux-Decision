@@ -13,6 +13,13 @@ models.
 - Default gate 0.6, so that more requests are answered in one pass. The published numbers used 0.9 (`--gate 0.9`).
 - Engines: vLLM 0.19.1 and 0.31 (with a plugin for prompt-bidirectional Instant models), transformers, llama.cpp
   (GGUF, with patches for Instant models) and MLX (mlx-vlm).
+- `--backend llamacpp-pool`: one business process that reads a `.env` (or `--config`) and spawns and supervises a pool
+  of `llama-server` children on one GPU, growing the pool one process at a time until VRAM runs out (per-PID
+  measurement, 1.2 x headroom over a reserve), behind a `/health` + `/props` readiness gate that refuses a build
+  without patch 0003, with backoff restarts, suspect-child probes, and one lane per question that moves a failed call
+  to another live child. `GET /pool/status` reports the pool; a request over `LLAMACPP_SERVE_TIMEOUT_S` gets 504 with
+  `Retry-After`. `serve` takes its defaults from the configuration file, so `python -m startlux_decide serve` with no
+  arguments is a deployment (`docs/llamacpp_pool.md`, `.env.example`).
 - The `vllm` extra installs vLLM 0.31.0, which fixes the security advisories against 0.19.1. The engine still runs
   on 0.19.1, the version of the published numbers.
 - Images in the evidence and prompts up to 262,144 tokens.
