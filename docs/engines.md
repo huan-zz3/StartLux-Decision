@@ -205,8 +205,12 @@ thing an operator starts: it reads its `.env`, spawns the children itself, and s
 launcher command, no second terminal, and nothing else reads `.env`.
 
 ```bash
-python -m startlux_decide serve      # with .env naming BACKEND=llamacpp-pool, MODEL_DIR and the LLAMACPP_* keys
+no_proxy=127.0.0.1,localhost,::1 python -m startlux_decide serve   # with .env naming BACKEND=llamacpp-pool, MODEL_DIR and the LLAMACPP_* keys
 ```
+
+`no_proxy` is not optional decoration: the readiness probes are `urllib` calls to `127.0.0.1`, and `urllib` routes
+them through `http_proxy` when the shell exports one (§6, "Start with `no_proxy`"). A shell without a proxy needs no
+prefix.
 
 The full plan, every `.env` key and the failure matrix are in [llamacpp_pool.md](llamacpp_pool.md); `.env.example` in
 the repository root carries the keys with this machine's paths. In short:

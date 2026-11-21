@@ -104,8 +104,11 @@ PyTorch 上的进程内参考实现（`--backend transformers`，extra `[transfo
 `--backend llamacpp-pool` 在一块 GPU 上用 N 个 `llama-server` 子进程服务一个 Instant 文件夹。每个子进程都以 `--parallel 1` 运行，因为 Instant 的读取需要整条提示在一个微批次、一个槽位里完成，所以吞吐来自进程数量，而不是单个进程内部的批处理。业务进程是父进程，也是运维唯一需要启动的东西：它读取自己的 `.env`，自己拉起子进程，并在退出时把它们停掉。没有单独的启动器命令，不需要第二个终端，其他任何东西都不读 `.env`。
 
 ```bash
-python -m startlux_decide serve      # with .env naming BACKEND=llamacpp-pool, MODEL_DIR and the LLAMACPP_* keys
+no_proxy=127.0.0.1,localhost,::1 python -m startlux_decide serve   # with .env naming BACKEND=llamacpp-pool, MODEL_DIR and the LLAMACPP_* keys
 ```
+
+`no_proxy` 不是可有可无的装饰：就绪探测是对 `127.0.0.1` 的 `urllib` 调用，而 shell 导出了 `http_proxy` 时
+`urllib` 会把它们送进代理（§6 的「shell 里导出了代理时，启动要带 `no_proxy`」）。没有代理的 shell 不需要这个前缀。
 
 完整方案、每个 `.env` 键和失败矩阵都在 [llamacpp_pool.md](llamacpp_pool.md) 中；仓库根目录的 `.env.example` 带着这些键和本机的路径。简言之：
 

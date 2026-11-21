@@ -303,6 +303,18 @@ argparse 的 choices 元组校验 `BACKEND`；`load_config` 校验 `LLAMACPP_*` 
 —— 连上去就会静默地给出错误答案。这样的端口绝不使用：第一个进程会带端口号中止；后续进程则以
 `growth_stopped: "port busy"` 停止增长。运维方去杀掉遗留进程；池不动它。
 
+**shell 里导出了代理时，启动要带 `no_proxy`。** 就绪检查（`/health`、`/props`）与探针 read-out 都是对
+`127.0.0.1` 的普通 `urllib` 调用，而 `urllib` 会把每个请求（包括回环）都发给 shell 导出的 `http_proxy`。设了代理
+却没有 `no_proxy` 时，代理会用 502 应答这个回环请求，于是明明已经在监听的子进程被报成
+`no /health answer within N s`，池拒绝启动。子进程本身与 lane 流量（aiohttp）不受影响，只有标准库的探测会中招。
+这是代理配置问题、不是池的设置，修复应该在 shell 里：
+
+```bash
+no_proxy=127.0.0.1,localhost,::1 python -m startlux_decide serve
+```
+
+（在 shell profile 里加 `no_proxy` 同样有效。不要用"给服务导出代理"的方式去绕。）
+
 ## 7. 增长池子
 
 `plan.py` 的"纯"在于它自己不做 I/O：它驱动一个 `start_one` 可调用对象与一个 `free_mb` 可调用对象（子进程归
@@ -467,7 +479,8 @@ S5 仅用标准库（runner 用 `urllib` 探测，与 `launch.py` 一样）；S3
    `qwen35.attention.causal = false`（否则就绪 `/props` 门禁会拒绝该子进程，而
    `--override-kv qwen35.attention.causal=bool:false` 是文档化的补救手段，不是默认）。
 3. **不带任何参数**运行 `python -m startlux_decide serve`（`.env` 指定 `BACKEND`、`MODEL_DIR` 与 `LLAMACPP_*`
-   键），前台运行；`/pool/status` 报告池状态，Ctrl-C 后 GPU 上不留任何子进程。
+   键），前台运行；`/pool/status` 报告池状态，Ctrl-C 后 GPU 上不留任何子进程。shell 导出了代理时前面加
+   `no_proxy=127.0.0.1,localhost,::1`（§6）：就绪探测是对回环的 `urllib` 调用，`urllib` 会把它们发给代理。
 4. 一个文本问题：答案与同一 prompt 上单进程 `--backend llamacpp` 的结果一致。
 5. 一个图片问题：与单进程运行得到相同首选项；启动日志不出现 "separate micro-batches" 警告，`/pool/status`
    显示每个子进程都通过了 `/props` 门禁。

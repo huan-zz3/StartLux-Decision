@@ -337,6 +337,19 @@ possibly with a different model or context — connecting to it would silently s
 never used: the first process aborts with the port number in the message; a later process stops growth with
 `growth_stopped: "port busy"`. The operator kills the leftover; the pool does not.
 
+**Start with `no_proxy` when the shell exports a proxy.** Readiness (`/health`, `/props`) and the probe read-out are
+plain `urllib` calls to `127.0.0.1`, and `urllib` sends every request — loopback included — to whatever `http_proxy`
+the shell exports. With a proxy set and no `no_proxy`, the proxy answers the loopback call with 502 and a child that is
+already listening is reported as `no /health answer within N s`, so the pool refuses to start. The children and the
+lane traffic (aiohttp) are unaffected; only the stdlib probes are. This is a proxy-configuration matter, not a pool
+setting — the fix belongs in the shell:
+
+```bash
+no_proxy=127.0.0.1,localhost,::1 python -m startlux_decide serve
+```
+
+(`no_proxy` in the shell profile works equally well. Do not "fix" it by exporting a proxy for the service.)
+
 ## 7. Growing the pool
 
 `plan.py` is pure in the sense that it does no I/O itself: it drives a `start_one` callable and a `free_mb` callable
@@ -516,6 +529,8 @@ The existing suite must stay green (`python3 -m unittest -v`), and the new tests
    `--override-kv qwen35.attention.causal=bool:false` is the documented remedy, not the default).
 3. `python -m startlux_decide serve` **with no arguments** (the `.env` names `BACKEND`, `MODEL_DIR` and the
    `LLAMACPP_*` keys), in the foreground; `/pool/status` reports the pool and Ctrl-C leaves no child on the GPU.
+   In a shell that exports a proxy, prefix `no_proxy=127.0.0.1,localhost,::1` (§6): the readiness probes are
+   `urllib` calls to loopback and `urllib` would send them to the proxy.
 4. One text question: the answer matches the single-process `--backend llamacpp` result on the same prompt.
 5. One image question: same top option as the single-process run; the startup log shows no
    "separate micro-batches" warning and `/pool/status` shows every child passed the `/props` gate.

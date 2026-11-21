@@ -19,7 +19,7 @@ StartLux-Decision 的推理引擎与 HTTP 服务端（Python 包 `startlux-decid
 ```bash
 pip install -e '.[vllm]'          # 开发/服务；核心依赖只有 aiohttp + transformers
 pip install -e '.[finetune]'      # v1.1 Instant 微调：torch + transformers 5.8 + peft + Pillow/torchvision + 快速线性注意力核
-python -m startlux_decide serve   # 前台服务；读 --config（默认 .env），llamacpp-pool 时自己拉起并监管子进程
+no_proxy=127.0.0.1,localhost,::1 python -m startlux_decide serve   # 前台服务；读 --config（默认 .env）；shell 有代理时必须带 no_proxy
 python3 -m unittest -v            # 全量测试（~380 tests / ~80 s，stdlib 即可跑，缺可选依赖的用例 skip）
 python3 -m unittest -q tests.test_controls tests.test_readout          # 单个/多个文件
 python3 -m unittest -q tests.test_finetune                             # 微调脚本的数据/分桶/温度单测；tiny 模型用例缺依赖时 skip
