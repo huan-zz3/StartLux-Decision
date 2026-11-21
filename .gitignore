@@ -18,3 +18,4 @@ models/
 data/*
 !data/decision_sample/
 .slim/deepwork/
+.env

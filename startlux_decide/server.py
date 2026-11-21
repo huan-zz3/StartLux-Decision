@@ -8,11 +8,18 @@ runs its own pipeline).
     GET  /health         status and model kind (always open); engine and defaults too when no API keys are set or
                          the request carries a valid key
     GET  /openrouter/models (configurable)  the operator's OpenRouter provider models document, served as it is
+    GET  /pool/status    the llama.cpp pool's own view (added only when create_app gets a pool_status callable;
+                         not in OPEN_PATHS, so with API keys configured it needs one, else it is open like /health)
 
 Options for serving publicly (ServeOptions): API keys (every route except /health then needs "Authorization: Bearer
 <key>", else 401), an in-flight limit for decision requests (answered at once with 429 and Retry-After: 1 when
 reached, never queued), the OpenRouter models document, an access log without content, and a request log with
 content (serving.RequestLog, off unless configured).
+
+``create_app(decide_timeout=...)`` bounds the ``decider.decide`` call only (the body read stays aiohttp's job): a
+request that runs over it is cancelled and answered 504 with ``Retry-After: 1``; None (the default) means no
+budget. The cancellation unwinds through the pipeline, so the 504 is an ordinary return that the envelope, the
+access log and the request log all record.
 
 Every response carries an ``x-request-id`` header (the client's own when it sent a valid one) and the same value in
 ``x-typesafe-request-id``. Errors are {"error": message, "detail": [{"loc", "msg", "type"}]}: 401 without a valid key,
@@ -22,6 +29,7 @@ keys or request content; request content goes only to the request log.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -62,6 +70,8 @@ FOLDER = web.AppKey("folder", ModelFolder)
 NAME = web.AppKey("name", str)
 OPTIONS = web.AppKey("options", ServeOptions)
 INFLIGHT = web.AppKey("inflight", _Inflight)
+TIMEOUT = web.AppKey("decide_timeout", object)          # float | None; object keeps the None default honest
+POOL_STATUS = web.AppKey("pool_status", Callable)       # () -> dict, the pool's read-only view
 
 
 def error(status: int, message: str, loc: list | None = None, kind: str = "value_error") -> web.Response:
@@ -192,7 +202,16 @@ async def decisions(request: web.Request) -> web.Response:
     try:
         controls = decider.controls(body)
         run = replace(controls, details=True, thought_text=True) if keep else controls   # the log keeps thoughts
-        decision = await decider.decide(body.get("state"), questions, run, images=body.get("images"))
+        call = decider.decide(body.get("state"), questions, run, images=body.get("images"))
+        timeout = request.app[TIMEOUT]
+        decision = await (call if timeout is None else asyncio.wait_for(call, timeout))
+    except asyncio.TimeoutError:
+        # Cancelled at the budget: an ordinary response, so the envelope logs status 504 and the guard's finally
+        # has already released the in-flight slot. Only the decide call is bounded; the body read is not.
+        response = error(504, f"the decision took longer than {request.app[TIMEOUT]:g} seconds; retry in a second",
+                         ["server"], "timeout")
+        response.headers["Retry-After"] = "1"
+        return response
     except RequestError as e:
         return error(422, str(e), e.loc)
     except BackendError as e:
@@ -221,6 +240,14 @@ async def openrouter_models(request: web.Request) -> web.Response:
     return web.Response(body=request.app[OPTIONS].models_document.get(), content_type="application/json")
 
 
+async def pool_status_view(request: web.Request) -> web.Response:
+    """GET /pool/status: the pool's own read-only view, exactly the dict its callable returned.
+
+    Not in OPEN_PATHS on purpose: with API keys configured this route needs one like every other route but
+    /health, because ports, PIDs and VRAM are not public engine details."""
+    return web.json_response(request.app[POOL_STATUS]())
+
+
 async def health(request: web.Request) -> web.Response:
     decider = request.app[DECIDER]
     out = {"status": "ok", "model": request.app[NAME], "kind": decider.folder.kind}
@@ -239,11 +266,17 @@ async def health(request: web.Request) -> web.Response:
 
 def create_app(folder: ModelFolder, backend: Backend, name: str, defaults: Controls | None = None,
                max_budget: int | None = None, context_length: int | None = None,
-               options: ServeOptions | None = None, images: dict | None = None) -> web.Application:
-    """The aiohttp application. The engine is started when the app starts and closed when it stops."""
+               options: ServeOptions | None = None, images: dict | None = None,
+               pool_status: Callable[[], dict] | None = None,
+               decide_timeout: float | None = None) -> web.Application:
+    """The aiohttp application. The engine is started when the app starts and closed when it stops.
+
+    ``pool_status`` and ``decide_timeout`` are the llama.cpp pool's hooks: the callable becomes GET /pool/status,
+    and the timeout bounds the decider.decide call (None disables it). Neither changes any other route."""
     options = options or ServeOptions()
     app = web.Application(client_max_size=MAX_BODY, middlewares=[_envelope, _guard])
     app[FOLDER], app[NAME], app[OPTIONS], app[INFLIGHT] = folder, name, options, _Inflight()
+    app[TIMEOUT] = decide_timeout
 
     async def start(app: web.Application) -> None:
         await backend.start()
@@ -266,4 +299,7 @@ def create_app(folder: ModelFolder, backend: Backend, name: str, defaults: Contr
         app.router.add_get(path, health)
     if options.models_document is not None:
         app.router.add_get(options.models_path, openrouter_models)
+    if pool_status is not None:
+        app[POOL_STATUS] = pool_status
+        app.router.add_get("/pool/status", pool_status_view)
     return app

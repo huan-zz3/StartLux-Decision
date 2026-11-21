@@ -13,6 +13,9 @@ import time
 from .controls import THOUGHT_GENERATIONS
 from .modelcfg import THINK_MODES, load_model_folder, load_tokenizer, think_mode
 
+BACKENDS = ("vllm", "transformers", "llamacpp", "llamacpp-pool", "mlx")
+DEFAULT_CONFIG = ".env"
+
 
 def _controls_json(text: str) -> dict:
     value = json.loads(text)
@@ -58,10 +61,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("serve", help="run the /v1/systemone server")
-    p.add_argument("--model", required=True, help="local model folder")
-    p.add_argument("--backend", choices=("vllm", "transformers", "llamacpp", "mlx"), default="vllm")
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8090)
+    p.add_argument("--config", default=DEFAULT_CONFIG, metavar="PATH",
+                   help="configuration file of this business process (default .env); the command line overrides it")
+    p.add_argument("--model", help="local model folder (default: MODEL_DIR from the configuration file)")
+    p.add_argument("--backend", choices=BACKENDS,
+                   help="engine (default: BACKEND from the configuration file, else vllm)")
+    p.add_argument("--host", help="bind address (default: SERVE_HOST from the configuration file, else 127.0.0.1)")
+    p.add_argument("--port", type=int, help="bind port (default: SERVE_PORT from the configuration file, else 8090)")
     p.add_argument("--name", help="model name in responses (default: the folder name)")
     g = p.add_argument_group("vllm backend")
     g.add_argument("--vllm-url", action="append", help="running vLLM server(s): URL, host:port or port; repeat or "
@@ -179,8 +185,50 @@ def raise_open_file_limit(want: int = 65536) -> tuple[int, int] | None:
     return soft, target
 
 
+def _resolve_serve(a: argparse.Namespace) -> None:
+    """Fill the four unset serve options from the configuration file and the environment (docs/llamacpp_pool.md §5).
+
+    Precedence, uniformly: explicit command-line value > ``.env``/environment > built-in default. ``None`` after
+    parsing means "not given", so only those are filled. An explicit ``--config`` that does not exist is an error, a
+    missing default ``.env`` is fine (environment-only configuration), and a malformed file is never ignored. The
+    merged mapping is left on ``a.env``: the pool branch passes it to ``load_config``, which requires the
+    ``LLAMACPP_*`` keys that a non-pool run must not be asked for."""
+    from .llamacpp_pool.config import ConfigError, merge_env, read_env_file
+
+    if a.config != DEFAULT_CONFIG and not os.path.isfile(a.config):
+        raise SystemExit(f"--config {a.config} does not exist")
+    try:
+        file_values = read_env_file(a.config)
+    except ConfigError as e:
+        raise SystemExit(str(e)) from None
+    merged = merge_env(file_values, os.environ)
+    a.env = merged
+
+    if a.model is None:
+        a.model = merged.get("MODEL_DIR") or None
+    if a.backend is None:
+        a.backend = merged.get("BACKEND") or "vllm"
+    if a.backend not in BACKENDS:
+        raise SystemExit(f"backend {a.backend!r} is not one of: {', '.join(BACKENDS)}")
+    if a.host is None:
+        a.host = merged.get("SERVE_HOST") or "127.0.0.1"
+    if a.port is None:
+        raw = (merged.get("SERVE_PORT") or "").strip()
+        if not raw:
+            a.port = 8090
+        else:
+            try:
+                a.port = int(raw)
+            except ValueError:
+                raise SystemExit(f"SERVE_PORT must be an integer, got {raw!r}") from None
+            if not 1024 <= a.port <= 65535:
+                raise SystemExit(f"SERVE_PORT must be at least 1024 and at most 65535, got {a.port}")
+
+
 def cmd_serve(a: argparse.Namespace) -> int:
     from aiohttp import web
+
+    _resolve_serve(a)
 
     from .pipeline import default_controls
     from .server import create_app
@@ -191,6 +239,8 @@ def cmd_serve(a: argparse.Namespace) -> int:
     if limit and limit[1] < 8192:
         logging.warning("open-file limit is %d: a busy server may fail with Too many open files; raise the hard "
                         "limit (ulimit -Hn, or LimitNOFILE in systemd)", limit[1])
+    if a.model is None:
+        raise SystemExit(f"the {a.backend} backend needs --model (or MODEL_DIR in .env)")
     options, tls = _public_options(a)
     folder = load_model_folder(a.model)
     if folder.kind == "instant" and a.think_mode not in (None, "never"):
@@ -204,6 +254,8 @@ def cmd_serve(a: argparse.Namespace) -> int:
     tokenizer = load_tokenizer(a.model)
     name = a.name or os.path.basename(os.path.normpath(a.model))
     servers = None
+    pool = None
+    pool_timeout = None
     try:
         if a.backend == "vllm":
             from .backends.vllm import VLLMBackend
@@ -229,17 +281,29 @@ def cmd_serve(a: argparse.Namespace) -> int:
         elif a.backend == "llamacpp":
             from .backends.llamacpp import LlamaCppBackend
             backend = LlamaCppBackend(a.llamacpp_url, tokenizer, folder.bidirectional)
+        elif a.backend == "llamacpp-pool":
+            from .llamacpp_pool import ConfigError, LlamaCppPool
+            from .llamacpp_pool.config import load_config
+            try:
+                config = load_config(a.env)
+            except ConfigError as e:
+                raise SystemExit(str(e)) from None
+            backend = pool = LlamaCppPool(config, tokenizer)
+            pool_timeout = config.serve_timeout_s
         else:
             from .backends.mlx import MLXBackend
             backend = MLXBackend(a.model, tokenizer, folder.bidirectional)
         images = {"max_images": 0 if a.no_images else a.max_images, "max_pixels": a.max_pixels}
-        app = create_app(folder, backend, name, defaults, max_budget, a.max_model_len, options, images)
+        app = create_app(folder, backend, name, defaults, max_budget, a.max_model_len, options, images,
+                         pool_status=pool.status if pool is not None else None, decide_timeout=pool_timeout)
         scheme = "https" if tls else "http"
         web.run_app(app, host=a.host, port=a.port, access_log=None, ssl_context=tls,
                     print=lambda _: logging.info("%s serving on %s://%s:%d/v1/systemone", name, scheme, a.host, a.port))
     finally:
         if servers:
             servers.stop()
+        if pool is not None:
+            asyncio.run(pool.close())
     return 0
 
 
