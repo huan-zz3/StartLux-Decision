@@ -121,7 +121,7 @@ no_proxy=127.0.0.1,localhost,::1 python -m startlux_decide serve   # with .env n
 
 **在目标机器上测得**（T10，15 GB，`LLAMACPP_VRAM_RESERVE_MB=1024`）：16K 上下文对 Q8_0（每个 2,944 MiB）和 Q4_K_M（每个 2,676 MiB）都能装下 4 个子进程；8K 上下文分别能装下 6 个和 8 个——吃掉显存的是 16K 的计算缓冲，而不是权重。4 个子进程的池在总体 prefill 速度上和一个子进程差不多（瓶颈在 GPU），所以池的收益是隔离和故障路由，而不是裸吞吐。`/pool/status` 报告实际启动了什么；具体数字和故障注入见 [llamacpp_pool.md](llamacpp_pool.md) §18。
 
-子进程拿到的正是 [deployment.md](deployment.md) 里的参数，再加上池自己的 `--host 127.0.0.1 --port <n>`、`-ngl 999 --no-webui --no-slots`；`CUDA_VISIBLE_DEVICES` 来自 `LLAMACPP_GPU`，`STARTLUX_LLAMACPP_BIDIR=server` 来自池的配置。池启动前就在应答的端口绝不会被使用：残留的 `llama-server` 可能正在服务另一个模型或上下文，因此第一个子进程会中止，之后再起的子进程会让增长停止。
+子进程拿到的正是 [deployment.md](deployment.md) 里的参数，再加上池自己的 `--host 127.0.0.1 --port <n>`、`-ngl 999 --no-webui --no-slots`；`CUDA_VISIBLE_DEVICES` 来自 `LLAMACPP_GPU`，`STARTLUX_LLAMACPP_BIDIR=server` 来自池的配置。同一个 `LLAMACPP_GPU` 索引也是增长规则读取空闲显存的那张卡（未设置时读第一张可见卡），所以把池钉在一张卡上时，不会被另一张卡装满而挡住增长。池启动前就在应答的端口绝不会被使用：残留的 `llama-server` 可能正在服务另一个模型或上下文，因此第一个子进程会中止，之后再起的子进程会让增长停止。
 
 ## MLX
 

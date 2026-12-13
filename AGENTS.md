@@ -11,7 +11,7 @@ StartLux-Decision 的推理引擎与 HTTP 服务端（Python 包 `startlux-decid
 - `startlux_decide/pipeline.py` 是核心：每个问题一个 asyncio task（问题之间不互相等 thought）；>26 选项先做 knock-out 分组；first read-out → AutoThink gate → 生成 thought（流式或分块，带循环检测）→ second read-out 与原概率按 `mix` 混合。
 - `startlux_decide/backends/base.py` 定义引擎契约：`readout` + `generate`（AutoThink 才用），可选 `generate_stream`、`prefill`（前缀缓存共享长 state）、`reads_images`。新增引擎实现这个接口，并让 `backends/__init__.py` 与 `cli.py --backend` 同时认识它。
 - `server.py` / `serving.py` 提供 `/v1/systemone`（别名 `/v1/decisions`）、`/v1/models`、`/health`、`/openrouter/models`；`llamacpp-pool` 运行时另加只读 `GET /pool/status`，决策请求超过 `LLAMACPP_SERVE_TIMEOUT_S` 时回 504 + `Retry-After`。
-- `startlux_decide/llamacpp_pool/` — 单卡 llama.cpp **进程池**（`--backend llamacpp-pool`）：业务进程是父进程，读配置、自己拉起 N 个 `llama-server`（每个 `--parallel 1`）、按显存逐台增长、退出时全部停掉。`config.py`（`.env` 解析 + 校验，`load_config` 纯函数）、`plan.py`（增长规则与子进程 argv，纯函数）、`runner.py`（子进程、`/health`+`/props` 就绪门禁、退避重启、suspect 探针）、`backend.py`（`Backend` 实现：`lane()` 按问题轮转，调用失败在存活子进程间至多各试一次并钉住新进程）、`status.py`（`/pool/status` 字典）。设计文档见 `docs/llamacpp_pool.md`，配置模板 `.env.example`。
+- `startlux_decide/llamacpp_pool/` — 单卡 llama.cpp **进程池**（`--backend llamacpp-pool`）：业务进程是父进程，读配置、自己拉起 N 个 `llama-server`（每个 `--parallel 1`）、按显存逐台增长、退出时全部停掉。`config.py`（`.env` 解析 + 校验，`load_config` 纯函数）、`plan.py`（增长规则与子进程 argv，纯函数）、`runner.py`（子进程、`/health`+`/props` 就绪门禁、退避重启、suspect 探针；增长判定读 `LLAMACPP_GPU` 那张卡的空闲显存，未设置才读第一张可见卡）、`backend.py`（`Backend` 实现：`lane()` 按问题轮转，调用失败在存活子进程间至多各试一次并钉住新进程）、`status.py`（`/pool/status` 字典）。设计文档见 `docs/llamacpp_pool.md`，配置模板 `.env.example`。
 - `vllm_plugin.py`（约 860 行）是 vLLM 通用插件，给 Instant 模型做 prompt 双向注意力；由 `STARTLUX_PREFIX_BIDIR=1` 门控，版本白名单为 vLLM 0.19.1 / 0.31.0，其他版本需 `STARTLUX_PREFIX_BIDIR_ALLOW_VERSION=1` 并重跑 fp32 校验。
 
 ## 命令

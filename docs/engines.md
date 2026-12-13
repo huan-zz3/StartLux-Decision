@@ -251,7 +251,9 @@ started; the numbers and the failure injections are in [llamacpp_pool.md](llamac
 
 The children get exactly the flags of [deployment.md](deployment.md) plus the pool's `--host 127.0.0.1 --port <n>`,
 `-ngl 999 --no-webui --no-slots`; `CUDA_VISIBLE_DEVICES` comes from `LLAMACPP_GPU` and `STARTLUX_LLAMACPP_BIDIR=server`
-from the pool's configuration. A port that already answers before the pool starts is never used: a leftover
+from the pool's configuration. The same `LLAMACPP_GPU` index is the card whose free memory the growth rule reads (the
+first visible GPU when it is unset), so a pool pinned to one GPU is not stopped by another card being full. A port that
+already answers before the pool starts is never used: a leftover
 `llama-server` may serve another model or context, so the first child aborts and a later one stops growth.
 
 ## MLX

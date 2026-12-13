@@ -246,7 +246,7 @@ AutoThink 提供。只为一次读出训练的因果（causal）模型目录可�
  "processes": [{"port": 18081, "pid": 4242, "state": "live", "suspect": false, "restarts": 0, "uptime_s": 512}]}
 ```
 
-`size` 是启动了多少个子进程，`live` 是现在有多少个**可用**：某个子进程在调用失败之后、还没通过后台探针之前属于可疑（suspect），它保持 `state: "live"`（进程还活着），但带有 `"suspect": true`，且不计入 `live`，因为请求会绕开它。`growth_stopped` 是增长结束的原因（`"vram"`、`"start failed"`、`"port busy"`，或因达到上限、或池仍在增长而为 `null`）。`state` 为 `live`、`restarting` 或 `failed`。`lane_moves` 统计的是失败后被移到另一个子进程上的调用次数，不是问题数。该文档中的任何内容都不会改变池的状态；`vram_free_mb` 是每个请求一次 `nvidia-smi` 查询。
+`size` 是启动了多少个子进程，`live` 是现在有多少个**可用**：某个子进程在调用失败之后、还没通过后台探针之前属于可疑（suspect），它保持 `state: "live"`（进程还活着），但带有 `"suspect": true`，且不计入 `live`，因为请求会绕开它。`growth_stopped` 是增长结束的原因（`"vram"`、`"start failed"`、`"port busy"`，或因达到上限、或池仍在增长而为 `null`）。`state` 为 `live`、`restarting` 或 `failed`。`lane_moves` 统计的是失败后被移到另一个子进程上的调用次数，不是问题数。该文档中的任何内容都不会改变池的状态；`vram_free_mb` 是 `LLAMACPP_GPU` 指定的那张卡（取其第一个索引；未设置时是第一张可见卡）的空闲显存，每个请求读一次 `nvidia-smi`。
 
 ## Python
 

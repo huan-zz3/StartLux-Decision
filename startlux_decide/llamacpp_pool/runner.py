@@ -110,6 +110,39 @@ class Child:
         return int(max(0.0, self._clock() - self.started_at)) if self.alive() else 0
 
 
+def _free_mb_for_gpu(output: str, gpu: str | None) -> int:
+    """Pick one free-memory number from ``nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits``
+    output.
+
+    ``gpu`` is ``LLAMACPP_GPU``, the value exported as ``CUDA_VISIBLE_DEVICES``. When it is ``None`` every GPU is
+    visible and the first row is read (the historical behaviour). Otherwise the first comma-separated entry is the GPU
+    index to match against the ``index`` column; a missing or non-integer index is an explicit error, never a fallback
+    to GPU 0.
+    """
+    lines = [line for line in output.splitlines() if line.strip()]
+    if gpu is None:
+        if not lines:
+            raise RuntimeError(f"nvidia-smi returned no GPU rows (LLAMACPP_GPU unset): {output!r}")
+        return int(lines[0].split(",")[-1].strip())
+    index_text = gpu.split(",")[0].strip()
+    try:
+        wanted = int(index_text)
+    except ValueError:
+        raise ValueError(f"LLAMACPP_GPU {gpu!r}: first entry {index_text!r} is not a GPU index; "
+                         f"nvidia-smi output: {output!r}") from None
+    for line in lines:
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            index = int(parts[0])
+        except ValueError:
+            continue
+        if index == wanted:
+            return int(parts[1])
+    raise RuntimeError(f"nvidia-smi reports no GPU index {wanted} (LLAMACPP_GPU={gpu!r}); output: {output!r}")
+
+
 class Runner:
     """The child processes of one pool (module docstring).
 
@@ -176,7 +209,8 @@ class Runner:
         return pool_status(self)
 
     def vram_free_mb(self) -> int:
-        """Free device memory in MB: one ``nvidia-smi`` call (or the injected measurement)."""
+        """Free device memory in MB of the GPU ``LLAMACPP_GPU`` names, or of the first visible one when it is unset:
+        one ``nvidia-smi`` call (or the injected measurement)."""
         return int(self._free())
 
     # ------------------------------------------------------------------ growing
@@ -424,11 +458,12 @@ class Runner:
             log_file.flush()
         return proc
 
-    @staticmethod
-    def _nvidia_free_mb() -> int:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+    def _nvidia_free_mb(self) -> int:
+        """Free memory in MB of the GPU ``LLAMACPP_GPU`` names (its first index), or of the first visible GPU when it
+        is unset: one ``nvidia-smi`` call, parsed by ``_free_mb_for_gpu``."""
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=30, check=True)
-        return int(out.stdout.strip().splitlines()[0])
+        return _free_mb_for_gpu(out.stdout, self.config.gpu)
 
     @staticmethod
     def _nvidia_vram_of(pid: int) -> int | None:

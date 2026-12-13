@@ -264,7 +264,9 @@ failure and has not passed its background probe yet is suspect: it stays `state:
 carries `"suspect": true` and is not counted in `live`, because requests are routed around it. `growth_stopped` is why
 growth ended (`"vram"`, `"start failed"`, `"port busy"`, or `null` when the cap or a still-growing pool ended it).
 `state` is `live`, `restarting` or `failed`. `lane_moves` counts calls that were moved to another child after a
-failure, not questions. Nothing in the document changes the pool; `vram_free_mb` is one `nvidia-smi` query per request.
+failure, not questions. Nothing in the document changes the pool; `vram_free_mb` is the free memory of the GPU
+`LLAMACPP_GPU` names (its first index, or the first visible GPU when unset), read with one `nvidia-smi` query per
+request.
 
 ## Python
 
