@@ -4,11 +4,13 @@ marks in the state that say where each image goes.
 * ``place_images(state, n)``: the state as text with the place of every image. A string state (or the text of a JSON
   state) with exactly n "<image>" marks gets an image at each mark, in order; without marks the images come first
   (one image alone, several as "Image 1: ...", "Image 2: ..." on their own lines), then a blank line and the state.
-* ``Media``: the decoded images of one request. Each image is resized by the engine's image processor so that both
-  sides are multiples of 32 pixels (16-pixel patches, 2 x 2 merged) and it has between `min_pixels` (65,536) and
-  `max_pixels` (1,048,576) pixels, keeping its aspect ratio (``smart_resize``, the rule of the processor); it then
-  takes one token per 32 x 32 pixels, so a 1024 x 1024 photo is 1,024 tokens. The package computes that size itself,
-  for its token counts, and the engines resize with the same bounds.
+* ``Media``: the images of one request. Each image is resized by the engine's image processor so that both sides are
+  multiples of 32 pixels (16-pixel patches, 2 x 2 merged) and it has between `min_pixels` (65,536) and `max_pixels`
+  (1,048,576) pixels, keeping its aspect ratio (``smart_resize``, the rule of the processor); it then takes one token
+  per 32 x 32 pixels, so a 1024 x 1024 photo is 1,024 tokens. The package computes that size itself, for its token
+  counts, and the engines resize with the same bounds. Decoding the pixels is deferred to the first use of
+  ``Media.images``: ``load_media`` validates the header (format, size) but an engine that sends the raw bytes
+  (llama.cpp) never decodes them, so a broken pixel stream only raises when ``.images`` is first read.
 
 In a rendered prompt an image is the placeholder of the folder's chat template (``IMAGE_PLACEHOLDER``); the engine
 puts the image's tokens there.
@@ -79,18 +81,35 @@ def decode(value: Any) -> tuple[bytes, str]:
 
 @dataclass
 class Media:
-    """The images of one request: the encoded bytes as sent, the decoded RGB images (PIL), their sizes after the
-    processor's resize and their token counts."""
+    """The images of one request: the encoded bytes as sent, their sizes after the processor's resize, their token
+    counts, and (decoded on first use) the RGB images (PIL)."""
     raw: list = field(default_factory=list)          # (bytes, MIME type)
-    images: list = field(default_factory=list)       # PIL images, RGB, original size
     sizes: list = field(default_factory=list)        # (height, width) after the resize
     tokens: list = field(default_factory=list)       # image tokens per image
     min_pixels: int = MIN_PIXELS
     max_pixels: int = MAX_PIXELS
-    _uris: list | None = None
+    _images: list | None = field(default=None, repr=False)   # PIL images, RGB, original size, decoded on first use
+    _b64: list | None = field(default=None, repr=False)
+    _uris: list | None = field(default=None, repr=False)
 
     def __len__(self) -> int:
-        return len(self.images)
+        return len(self.sizes)
+
+    @property
+    def images(self) -> list:
+        """The decoded images (PIL, RGB), decoded on first use: an engine that sends the raw bytes (llama.cpp) never
+        reads them. The returned list is this Media's own cache, so callers may swap an image in place
+        (``media.images[k] = ...``, as the fine-tuning loop resizes) — but there is no setter to replace the list."""
+        if self._images is None:
+            from PIL import Image
+            self._images = [Image.open(io.BytesIO(raw)).convert("RGB") for raw, _ in self.raw]
+        return self._images
+
+    def raw_b64(self) -> list[str]:
+        """Every image as base64 of the bytes the client sent (no data URI prefix)."""
+        if self._b64 is None:
+            self._b64 = [base64.b64encode(raw).decode("ascii") for raw, _ in self.raw]
+        return self._b64
 
     def data_uris(self) -> list[str]:
         """Every image as a data URI of its original bytes (what an OpenAI-style server is sent)."""
@@ -107,7 +126,9 @@ class Media:
 
 def load_media(values: Sequence[Any], min_pixels: int = MIN_PIXELS, max_pixels: int = MAX_PIXELS,
                max_images: int = MAX_IMAGES, factor: int = FACTOR) -> Media:
-    """Decode the images of a request (base64 strings or data URIs); raises ValueError for anything unreadable."""
+    """Read the images of a request (base64 strings or data URIs); raises ValueError for anything unreadable. Only the
+    header is read here (format and size); the pixels are decoded on the first use of ``Media.images``, so corrupt
+    pixel data raises there, not here."""
     try:
         from PIL import Image, UnidentifiedImageError
     except ImportError:
@@ -120,14 +141,13 @@ def load_media(values: Sequence[Any], min_pixels: int = MIN_PIXELS, max_pixels: 
     for k, value in enumerate(values):
         raw, mime = decode(value)
         try:
-            img = Image.open(io.BytesIO(raw))
-            fmt = (img.format or "").lower()
-            img = img.convert("RGB")
+            with Image.open(io.BytesIO(raw)) as img:
+                fmt = (img.format or "").lower()
+                w, h = img.size
         except (UnidentifiedImageError, OSError) as e:
             raise ValueError(f"image {k + 1} is not a readable image ({e})") from None
-        h, w = smart_resize(img.height, img.width, factor, min_pixels, max_pixels)
+        h, w = smart_resize(h, w, factor, min_pixels, max_pixels)
         media.raw.append((raw, mime or (f"image/{fmt}" if fmt else "")))
-        media.images.append(img)
         media.sizes.append((h, w))
         media.tokens.append((h // factor) * (w // factor))
     return media

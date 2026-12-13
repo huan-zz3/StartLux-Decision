@@ -11,6 +11,11 @@ models.
   once. A cancelled call (the 504 or a client that gave up) cools the child instead of judging it and keeps its GPU
   permit for the cooldown residue; pool children are built with `attempts` fixed at 1. `cache_prompt:false` is now
   documented as a bidirectional-correctness requirement, not parity with vLLM.
+- llama.cpp image requests now send the client's raw bytes: the business process no longer decodes, resizes or
+  re-encodes images (3 maps of 832×704: about 113 ms saved per request, upload down from 0.84 MB to 0.24 MB). The
+  server interpolates the pixels, so the llama.cpp path is no longer pixel-identical to vLLM/transformers (option
+  probabilities differed by at most 0.003). `Media.images` now decodes on first access; the fine-tuning path is
+  unchanged.
 - Decision server with the `/v1/systemone` request format (also served as `/v1/decisions`), typed questions
   (`choice`, `noul`, `score`) and a probability for every option.
 - AutoThink path: confidence gate, thought generation with a loop check, second read-out and mixture, with request

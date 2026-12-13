@@ -109,9 +109,26 @@ class PlacesAndSizesTest(unittest.TestCase):
 class MediaTest(unittest.TestCase):
     def test_decode_and_count(self):
         from startlux_decide.images import load_media
-        m = load_media([png(1024, 1024), png(64, 32, uri=False)])
+        imgs = [png(1024, 1024), png(64, 32, uri=False)]
+        m = load_media(imgs)
         self.assertEqual((len(m), m.sizes, m.tokens), (2, [(1024, 1024), (192, 384)], [1024, 72]))   # 64 x 32 up
         self.assertTrue(m.data_uris()[1].startswith("data:image/png;base64,"))
+        self.assertEqual([(img.mode, img.size) for img in m.images], [("RGB", (1024, 1024)), ("RGB", (64, 32))])
+        payloads = [s.split(",", 1)[-1] for s in imgs]
+        self.assertEqual(m.raw_b64(), [base64.b64encode(base64.b64decode(s)).decode() for s in payloads])
+
+    def test_images_are_decoded_lazily(self):
+        """load_media reads only the header: a broken pixel stream raises when .images is first read, not here."""
+        from startlux_decide.images import load_media
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (0, 0, 0)).save(buf, "PNG")
+        m = load_media([base64.b64encode(buf.getvalue()[: len(buf.getvalue()) // 2]).decode()])
+        self.assertEqual((len(m), m.sizes), (1, [smart_resize(64, 64)]))          # the header was read
+        with self.assertRaisesRegex(OSError, "truncated"):
+            m.images                                                              # the pixels are not decoded yet
+
+    def test_bad_values(self):
+        from startlux_decide.images import load_media
         for bad, why in (("not base64 !", "base64"), (base64.b64encode(b"text").decode(), "not a readable image"),
                          (7, "base64 string")):
             with self.assertRaisesRegex(ValueError, why):

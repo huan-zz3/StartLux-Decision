@@ -155,15 +155,18 @@ off. Tested with llama.cpp b11549.
 the same repository as the GGUF) and `--image-min-tokens 64 --image-max-tokens 1024` (the package's pixel bounds in
 tokens). `/props` then reports the vision modality and the server's media marker, and the backend takes images
 (`engine.images` in `/health` is true). A call with images sends `"prompt": {"prompt_string": ..., "multimodal_data":
-[...]}`: the rendered prompt as text with the media marker at each image's place, and the images as base64 PNGs. llama.cpp
-tokenizes the text itself, because an object prompt cannot carry token ids (its count equalled the Hugging Face
-tokenizer's on every image request of the smoke test), and adds `<|vision_start|>` and `<|vision_end|>` around each
-image. The backend has already resized every image with PIL (bicubic) to the processor size, so the server's own resize
-does nothing and the pixels are the ones vLLM reads. After every image call it compares the server's `tokens_evaluated`
-with its own count (text tokens, plus 2 and the image's tokens for each image; `/tokenize` tells a difference in the text
-from one in the images) and raises when they differ, for example when the server was started with a smaller
-`--image-max-tokens` and resized an image. Without `--mmproj`, a request with images gets a 422. Text-only calls are what
-they were.
+[...]}`: the rendered prompt as text with the media marker at each image's place, and the images as base64 of the
+bytes the client sent. llama.cpp tokenizes the text itself, because an object prompt cannot carry token ids (its count
+equalled the Hugging Face tokenizer's on every image request of the smoke test), and adds `<|vision_start|>` and
+`<|vision_end|>` around each image. The backend does not decode, resize or re-encode the images: llama-server resizes
+them itself with the same 32-pixel grid as the package, and the token count is checked by the server's
+`tokens_evaluated`. After every image call it compares that count with its own (text tokens, plus 2 and the image's
+tokens for each image; `/tokenize` tells a difference in the text from one in the images) and raises when they differ,
+for example when the server was started with a smaller `--image-max-tokens` and resized an image. Sending the raw
+bytes saves the decode, resize and PNG encode in the business process and uploads less; the pixels are then
+interpolated by the server, so they are no longer identical to what vLLM reads (on 3 maps of 832×704, Q4_K_M and a
+single question, the option probabilities differed by at most 0.003). Without `--mmproj`, a request with images gets a
+422. Text-only calls are what they were.
 
 **Instant folders** need non-causal attention over the prompt in the full-attention layers. A released Instant GGUF
 carries `qwen35.attention.causal = false` (written by `patches/llama.cpp/0002-...`), and the prompt must be evaluated

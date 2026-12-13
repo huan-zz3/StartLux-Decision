@@ -37,16 +37,19 @@ llama.cpp does this with a non-causal context; the prompt must then be evaluated
 
 Images (llama-server started with ``--mmproj`` of the model; ``/props`` then reports the vision modality and the
 server's media marker): a call whose prompt holds images sends ``"prompt": {"prompt_string": ..., "multimodal_data":
-[...]}``: the rendered prompt as text with the server's media marker at each image's place, and each image as a
-base64 PNG. llama.cpp adds ``<|vision_start|>`` and ``<|vision_end|>`` around every image itself and tokenizes the
-text with its own tokenizer (an object prompt cannot carry token ids). The engine resizes every image with PIL
-(bicubic) to the processor size of the request (images.Media.sizes: multiples of 32, at most ``max_pixels``) before it
-sends it, so that the server's own resize does nothing and the pixels are the ones the other engines read; start
-llama-server with ``--image-min-tokens`` and ``--image-max-tokens`` equal to those bounds in tokens (64 and 1024 for
-65,536 and 1,048,576 pixels) so that it would not resize either. After every image call the engine compares the
-server's ``tokens_evaluated`` with its own count (text tokens + 2 + the image's tokens per image) and raises when they
-differ (a server that resized an image, or counts it differently); a different count of the text only (the two
-tokenizers split a rare word differently) is told apart with the server's ``/tokenize``.
+[...]}``: the rendered prompt as text with the server's media marker at each image's place, and each image as base64
+of the bytes the client sent. llama.cpp adds ``<|vision_start|>`` and ``<|vision_end|>`` around every image itself and
+tokenizes the text with its own tokenizer (an object prompt cannot carry token ids). The engine does not decode,
+resize or re-encode the images: llama-server resizes them itself with the same 32-pixel grid as the package
+(``images.smart_resize``, multiples of 32 pixels, between ``--image-min-tokens`` and ``--image-max-tokens``: 64 and
+1024 for 65,536 and 1,048,576 pixels). Sending the raw bytes avoids the decode, resize and PNG encode of every image
+in the business process (about 113 ms for 3 maps of 832 x 704) and uploads 0.24 MB instead of 0.84 MB of re-encoded
+PNGs. The pixels are then interpolated by the server, so they are no longer identical to what vLLM and transformers
+read: on 3 maps of 832 x 704, Q4_K_M and a single question, the option probabilities differed by at most 0.003. After
+every image call the engine still compares the server's ``tokens_evaluated`` with its own count (text tokens + 2 + the
+image's tokens per image) and raises when they differ (a server that resized an image differently, or counts it
+differently); a different count of the text only (the two tokenizers split a rare word differently) is told apart with
+the server's ``/tokenize``.
 
 Instant folders and images: the image's embeddings must be read together with the text in ONE micro-batch with
 non-causal attention, as in training. The server's context must be non-causal (the release GGUFs carry
@@ -62,9 +65,6 @@ is served with images by a server without that field.
 """
 from __future__ import annotations
 
-import asyncio
-import base64
-import io
 import logging
 import math
 import os
@@ -82,21 +82,6 @@ NEUTRAL = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.0, "typical_p": 1.0, "re
            "presence_penalty": 0.0, "frequency_penalty": 0.0, "dry_multiplier": 0.0, "xtc_probability": 0.0}
 DEFAULT_MARKER = "<__media__>"      # the media marker of servers that do not report one in /props
 COUNT_CACHE = 64                    # text pieces whose token count is remembered (image calls)
-
-
-def png_data(media: Media) -> list[str]:
-    """The request's images as the base64 PNGs llama-server is sent: resized with PIL (bicubic) to the processor
-    size where they are not at it yet, and encoded losslessly."""
-    from PIL import Image
-    resample = getattr(Image, "Resampling", Image).BICUBIC
-    out = []
-    for img, (h, w) in zip(media.images, media.sizes):
-        if (img.height, img.width) != (h, w):
-            img = img.resize((w, h), resample)
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", compress_level=1)
-        out.append(base64.b64encode(buf.getvalue()).decode("ascii"))
-    return out
 
 
 class LlamaCppBackend(Backend):
@@ -254,21 +239,8 @@ class LlamaCppBackend(Backend):
             raise BackendRequestError(f"the prompt has {len(pieces) - 1} image places for {len(media)} images")
         if any(self.media_marker in p for p in pieces):
             raise BackendRequestError("the text contains the server's media marker")
-        data = await self._encoded(media)
+        data = media.raw_b64()
         return {"prompt_string": self.media_marker.join(pieces), "multimodal_data": data}, pieces
-
-    @staticmethod
-    async def _encoded(media: Media) -> list[str]:
-        """The request's images as base64 PNGs (png_data), made once in a thread for all calls of the request."""
-        done = getattr(media, "_llamacpp_png", None)
-        if isinstance(done, list):
-            return done
-        if done is None:
-            done = asyncio.ensure_future(asyncio.to_thread(png_data, media))
-            media._llamacpp_png = done
-        data = await asyncio.shield(done)
-        media._llamacpp_png = data
-        return data
 
     def _count(self, piece: str) -> int:
         n = self._counts.get(piece)
@@ -280,7 +252,9 @@ class LlamaCppBackend(Backend):
 
     async def _check_prompt_tokens(self, out: dict, pieces: list[str], media: Media) -> None:
         """The server evaluated the prompt we meant: text tokens + (vision start and end + the image's tokens) per
-        image. A server that resized an image (or reads it with another projector) gives another count."""
+        image, the image's tokens being the engine's ``smart_resize`` of the image's header size. The server resizes
+        the raw bytes itself; a server whose resize lands on another size (or reads with another projector) gives
+        another count."""
         got = out.get("tokens_evaluated")
         if not isinstance(got, int):
             return                                      # an older server does not say
@@ -296,8 +270,8 @@ class LlamaCppBackend(Backend):
             return
         lo, hi = max(1, media.min_pixels // 1024), max(1, media.max_pixels // 1024)
         raise BackendError(f"llama-server evaluated {got} prompt tokens, the engine expected {want} ({sum(media.tokens)} "
-                           f"image tokens in {len(media)} images): the server resized an image or read it with "
-                           f"another projector. Start it with the mmproj of this model, --image-min-tokens {lo} "
+                           f"image tokens in {len(media)} images): the server resized an image differently or read it "
+                           f"with another projector. Start it with the mmproj of this model, --image-min-tokens {lo} "
                            f"--image-max-tokens {hi} (the engine's pixel bounds) and -ub large enough for the prompt")
 
     async def _request(self, path: str, body: dict | None) -> dict:

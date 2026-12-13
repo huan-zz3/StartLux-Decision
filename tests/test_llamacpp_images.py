@@ -1,5 +1,5 @@
 """llama-server with images (backends/llamacpp.py): what /props says, the prompt object (text with the server's media
-marker, each image a base64 PNG at the processor size), the token-count check, Instant folders (a non-causal
+marker, each image the base64 bytes the client sent), the token-count check, Instant folders (a non-causal
 server context is needed), servers without an mmproj, the whole pipeline over the fake server, and that text-only
 calls are exactly what they were. Needs aiohttp and Pillow."""
 from __future__ import annotations
@@ -30,7 +30,6 @@ MARKER = "<__media_Test1234__>"
 LETTERS = list(range(65, 70))
 
 if aiohttp is not None:
-    from startlux_decide.backends import llamacpp
     from startlux_decide.backends.llamacpp import LlamaCppBackend
 
 
@@ -46,7 +45,8 @@ def vision_handler(bodies, tok, vision=True, off_by=0, other_tokenizer=0, tokeni
         n = sum(len(tok.encode(p)) + other_tokenizer for p in prompt["prompt_string"].split(MARKER))
         for d in prompt["multimodal_data"]:
             w, h = Image.open(io.BytesIO(base64.b64decode(d))).size
-            n += 2 + (h // 32) * (w // 32)
+            h2, w2 = smart_resize(h, w)                       # the server resizes with its own 32-pixel grid
+            n += 2 + (h2 // 32) * (w2 // 32)
         return n + off_by
 
     async def handle(url, body):
@@ -103,7 +103,7 @@ class LlamaCppImagesTest(unittest.IsolatedAsyncioTestCase):
             want = prompt.replace(IMAGE_PLACEHOLDER, MARKER)
             self.assertEqual(body["prompt"]["prompt_string"], want)
             sizes = [Image.open(io.BytesIO(base64.b64decode(d))).size for d in body["prompt"]["multimodal_data"]]
-            self.assertEqual(sizes, [(w, h) for h, w in media.sizes])             # at the processor size
+            self.assertEqual(sizes, [(70, 50), (1500, 1200)])                      # the bytes the client sent
             self.assertEqual(media.sizes[0], smart_resize(50, 70))                 # 70 x 50 grown to 65,536 pixels
             self.assertGreaterEqual(media.sizes[0][0] * media.sizes[0][1], 65536)
             self.assertLessEqual(media.sizes[1][0] * media.sizes[1][1], 1 << 20)
@@ -113,7 +113,7 @@ class LlamaCppImagesTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, [])                                           # the counts agreed: no /tokenize
             img0 = Image.open(io.BytesIO(base64.b64decode(body["prompt"]["multimodal_data"][0])))
             self.assertEqual(img0.mode, "RGB")
-            # an image at the processor size goes out unchanged (lossless PNG)
+            # an image at the processor size goes out as the exact PNG the client sent (lossless) and decodes to its pixels
             exact = Image.new("RGB", (320, 256), (10, 200, 30))
             exact.putpixel((3, 4), (255, 0, 1))
             buf = io.BytesIO()
@@ -130,19 +130,20 @@ class LlamaCppImagesTest(unittest.IsolatedAsyncioTestCase):
                              (self.prompt(tok) + "<think>\nhmm").replace(IMAGE_PLACEHOLDER, MARKER))
             await backend.close()
 
-    async def test_encoded_once_per_request(self):
+    async def test_raw_bytes_encoded_once_per_request(self):
         tok, bodies = FakeTokenizer(), []
         async with FakeServer(vision_handler(bodies, tok, tokenize_calls=[])) as srv:
             backend = LlamaCppBackend(srv.url, tok)
             await backend.start()
             media = load_media([png(300, 200)])
-            with unittest.mock.patch.object(llamacpp, "png_data", wraps=llamacpp.png_data) as spy:
+            with unittest.mock.patch("startlux_decide.images.base64.b64encode", wraps=base64.b64encode) as spy:
                 await asyncio.gather(*(backend.readout(self.prompt(tok, state=f"{k} <image>"), LETTERS, media=media)
                                        for k in range(4)))
                 await backend.readout(self.prompt(tok), LETTERS, media=media)
             self.assertEqual(spy.call_count, 1)
             data = {json.dumps(b["prompt"]["multimodal_data"]) for b in bodies}
             self.assertEqual(len(data), 1)
+            self.assertIsNone(media._images)              # the llama.cpp path never decodes the pixels
             await backend.close()
 
     async def test_token_count_check(self):

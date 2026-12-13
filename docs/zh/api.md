@@ -185,7 +185,7 @@ AutoThink 模型在 4,096 个 token 时得 88.6，512 时得 80.4，256 时得 6
 |---|---|
 | 401 | 服务端配置了 API keys，而请求没有带其中之一对应的 `Authorization: Bearer <key>`（`/health` 之外的所有路由） |
 | 429 | 服务端已达到 `--max-inflight` 个决策请求；立即返回并带 `Retry-After: 1` |
-| 422 | 请求体不是 JSON 或不是对象；某个控制项取值不合法（请求级或选择题上的 `allow_none` 不是 true 或 false 也算）；某个问题无法渲染（缺少 instructions、11 个 score 等级、重复的 id 等）；Instant 模型被要求思考；`images` 无法读取、图片数量超过上限、`<image>` 标记与图片不匹配，或在只读文本的引擎/模型目录上提供了图片；引擎拒绝某个问题（提示超过其上下文） |
+| 422 | 请求体不是 JSON 或不是对象；某个控制项取值不合法（请求级或选择题上的 `allow_none` 不是 true 或 false 也算）；某个问题无法渲染（缺少 instructions、11 个 score 等级、重复的 id 等）；Instant 模型被要求思考；`images` 头部不可读（解不出 base64、不是图片）、图片数量超过上限、`<image>` 标记与图片不匹配，或在只读文本的引擎/模型目录上提供了图片；引擎拒绝某个问题（提示超过其上下文）。像素流损坏（头部可读、像素解不出）不是 422，而是引擎错误（502：llama.cpp 由服务端报错，transformers/MLX 在首次解码时抛出） |
 | 404, 405 | 未知路径或方法 |
 | 502 | 引擎失败或无法连接（每次调用试四次）；在 llama.cpp 进程池上，是没有存活的子进程，或每个存活的子进程都调用失败 |
 | 504 | 在 llama.cpp 进程池上，请求超过了 `LLAMACPP_SERVE_TIMEOUT_S`；返回时带 `Retry-After: 1` |
