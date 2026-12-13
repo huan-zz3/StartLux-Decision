@@ -12,7 +12,11 @@ as log-probabilities.
 Thoughts: ``/completion`` with the AutoThink sampling settings (min_p 0, as in vLLM), the stop string and the seed,
 and the sampler order of vLLM: temperature first, then top-k and top-p on the tempered distribution (llama.cpp's
 default chain applies top-p before the temperature, which keeps more tokens at temperature 0.6). Prompt caching is
-off for every call (``cache_prompt`` false), as prefix caching is off in vLLM.
+off for every call (``cache_prompt`` false) for a correctness reason, not parity with vLLM: an Instant prompt is read
+bidirectionally, so a cached prefix computed under a different suffix is wrong. llama.cpp's own guard only covers the
+per-request bidirectional mode (patch 0001), so ``server``-mode children have no upstream guard and ``cache_prompt:
+false`` is load-bearing — never flip it. The HTTP timeout is the caller's: the pool sets the compute budget and a
+transport backstop (``llamacpp_pool/backend.py``).
 
 Instant (prompt-bidirectional) folders need non-causal attention over the prompt in the full-attention layers.
 llama.cpp does this with a non-causal context; the prompt must then be evaluated alone and in one micro-batch.

@@ -3,7 +3,11 @@
 
 Every test is a public boundary of the subpackage: no test reaches into a module's private functions, except the one
 log-append test, which calls ``Runner._spawn_process`` because the injectable ``spawn`` seam replaces exactly that
-method (the statics are not otherwise reachable through the seam). S3 injects a
+method (the statics are not otherwise reachable through the seam), and ``_free_mb_for_gpu``, a pure parser tested
+directly because the GPU it reads cannot be faked through a seam. Two more private touches are unavoidable: ``_take``
+has no public alias (the cancellation helper is only reachable directly), and the built child's transport timeout is
+read through ``pool._lanes[0].backend`` because the pool exposes no accessor for it (``LlamaCppBackend.timeout`` itself
+is public). S3 injects a
 transport per lane (``LlamaCppBackend`` already accepts one), so the round robin and the move chain are pinned without
 HTTP servers; S4 runs real tiny HTTP servers (one thread each) and the runner's own ``urllib`` probes, so no model, no
 GPU and no aiohttp are needed. ``spawn``, ``free_mb`` and ``vram_of`` are the runner's seams.
@@ -31,9 +35,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from startlux_decide.backends.base import BackendError, BackendRequestError
 from startlux_decide.backends.fake import FakeTokenizer
 from startlux_decide.llamacpp_pool import ConfigError, LlamaCppPool, PoolConfig
+from startlux_decide.llamacpp_pool.backend import TRANSPORT_GRACE, _take
 from startlux_decide.llamacpp_pool.config import load_config, merge_env, read_env_file
 from startlux_decide.llamacpp_pool.plan import GrowthResult, StartFailed, child_argv, grow
-from startlux_decide.llamacpp_pool.runner import Runner, http_json
+from startlux_decide.llamacpp_pool.runner import Runner, _free_mb_for_gpu, http_json
 from startlux_decide.llamacpp_pool.status import pool_status
 
 CTX = 1024
@@ -51,7 +56,8 @@ def config(**over) -> PoolConfig:
         backend="llamacpp-pool", model_dir="/models/instant", serve_host="127.0.0.1", serve_port=8090,
         binary="/opt/llama-server", gguf="/models/model-Q8_0.gguf", mmproj="/models/mmproj-F16.gguf",
         quant="Q8_0", ctx=CTX, batch=CTX, gpu=None, base_port=18081, max_procs=0, vram_reserve_mb=0,
-        ready_timeout_s=5.0, request_timeout_s=5.0, serve_timeout_s=10.0, attempts=1, restart_limit=3,
+        ready_timeout_s=5.0, request_timeout_s=5.0, serve_timeout_s=10.0, attempts=1, max_compute=2,
+        restart_limit=3,
         backoff_s=(1.0, 2.0, 4.0), probe_interval_s=0.0,
         log_dir=tempfile.mkdtemp(prefix="llamacpp_pool_logs_"), bidir="server",
     )
@@ -90,12 +96,24 @@ def free_run(count: int) -> int:
 
 
 class Handle:
-    """The duck type `plan.grow` reads: `cost_mb`, and (for the pool) a port and `alive()`."""
+    """The duck type `plan.grow` reads: `cost_mb`, and (for the pool) a port and `alive()`.
+
+    The status fields are here so a test can assert through ``pool.status()`` (the public boundary) instead of
+    reaching into ``pool._lanes``; ``suspect`` lives on the handle because ``_Lane`` writes it there when present.
+    """
 
     def __init__(self, port: int, cost_mb: int | None = 500):
         self.port = port
         self.cost_mb = cost_mb
         self.up = True
+        self.suspect = False
+        self.pid = 40000 + port
+        self.restarts = 0
+        self.uptime_s = 0
+
+    @property
+    def state(self) -> str:
+        return "live" if self.up else "failed"
 
     def alive(self) -> bool:
         return self.up
@@ -132,9 +150,9 @@ class ConfigTest(unittest.TestCase):
                          ("llamacpp-pool", "/models/instant", "127.0.0.1", 8090))
         self.assertEqual((cfg.ctx, cfg.batch, cfg.base_port, cfg.max_procs), (16384, 16384, 18081, 0))
         self.assertEqual((cfg.vram_reserve_mb, cfg.ready_timeout_s, cfg.request_timeout_s, cfg.serve_timeout_s),
-                         (1024, 90.0, 180.0, 600.0))
-        self.assertEqual((cfg.attempts, cfg.restart_limit, cfg.backoff_s, cfg.probe_interval_s),
-                         (1, 3, (1.0, 2.0, 4.0), 15.0))
+                         (1024, 90.0, 10.0, 60.0))
+        self.assertEqual((cfg.attempts, cfg.max_compute, cfg.restart_limit, cfg.backoff_s, cfg.probe_interval_s),
+                         (1, 2, 3, (1.0, 2.0, 4.0), 15.0))
         self.assertEqual((cfg.bidir, cfg.gpu), ("server", None))
 
         cfg = load_config(env_values(LLAMACPP_CTX="4096", SERVE_PORT="9000", LLAMACPP_GPU="0"))
@@ -150,6 +168,7 @@ class ConfigTest(unittest.TestCase):
 
         for bad, key in ((dict(LLAMACPP_CTX="100"), "LLAMACPP_CTX"), (dict(SERVE_PORT="80"), "SERVE_PORT"),
                          (dict(LLAMACPP_ATTEMPTS="0"), "LLAMACPP_ATTEMPTS"),
+                         (dict(LLAMACPP_MAX_COMPUTE="0"), "LLAMACPP_MAX_COMPUTE"),
                          (dict(LLAMACPP_PROBE_INTERVAL_S="-1"), "LLAMACPP_PROBE_INTERVAL_S"),
                          (dict(LLAMACPP_READY_TIMEOUT_S="0"), "LLAMACPP_READY_TIMEOUT_S"),
                          (dict(LLAMACPP_QUANT="Q4_K_M"), "LLAMACPP_QUANT"),
@@ -157,6 +176,8 @@ class ConfigTest(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ConfigError) as raised:
                 load_config(env_values(**bad))
             self.assertIn(key, str(raised.exception))
+
+        self.assertEqual(load_config(env_values(LLAMACPP_MAX_COMPUTE="1")).max_compute, 1)
 
         self.assertEqual(load_config(env_values(LLAMACPP_BACKOFF_S="2, 4")).backoff_s, (2.0, 4.0))
         self.assertEqual(load_config(env_values(LLAMACPP_BACKOFF_S="")).backoff_s, (1.0, 2.0, 4.0))
@@ -193,6 +214,31 @@ class ConfigTest(unittest.TestCase):
             f.write(b"KEY=\xff\xfe\n")
         with self.assertRaises(ConfigError):
             read_env_file(raw)
+
+
+class NvidiaFreeTest(unittest.TestCase):
+    """`_free_mb_for_gpu` picks the row for `LLAMACPP_GPU`; no GPU or nvidia-smi call is involved."""
+
+    ROWS = "0, 1525\n1, 2855\n2, 14912\n"
+
+    def test_unset_gpu_reads_the_first_row(self):
+        self.assertEqual(_free_mb_for_gpu(self.ROWS, None), 1525)
+
+    def test_named_gpu_reads_matching_index(self):
+        self.assertEqual(_free_mb_for_gpu(self.ROWS, "2"), 14912)
+
+    def test_visible_list_takes_its_first_index(self):
+        self.assertEqual(_free_mb_for_gpu(self.ROWS, "0,1"), 1525)
+
+    def test_missing_index_is_an_error(self):
+        with self.assertRaises(RuntimeError) as raised:
+            _free_mb_for_gpu(self.ROWS, "3")
+        self.assertIn("3", str(raised.exception))
+        self.assertIn("0, 1525", str(raised.exception))
+
+    def test_non_integer_index_is_an_error(self):
+        with self.assertRaises(ValueError):
+            _free_mb_for_gpu(self.ROWS, "x")
 
 
 # ----------------------------------------------------------------------------- S2: plan
@@ -267,11 +313,17 @@ class PlanTest(unittest.TestCase):
 
 # ----------------------------------------------------------------------------- S3: lanes
 class FakeChild:
-    """A transport per lane. It answers /props for `start()`, /completion for a read-out, and can fail either way."""
+    """A transport per lane. It answers /props for `start()`, /completion for a read-out, and can fail either way.
 
-    def __init__(self, ctx=CTX):
+    ``delay`` makes a completion take time (the pool's concurrency and timeout tests need it) and ``flight`` is a shared
+    ``{"now", "max"}`` counter so a test can observe how many children computed at the same instant.
+    """
+
+    def __init__(self, ctx=CTX, flight=None):
         self.calls = []
         self.fail = None                                     # None | "error" | "request"
+        self.delay = 0.0
+        self.flight = flight if flight is not None else {"now": 0, "max": 0}
         self.props = {"default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": True},
                       "media_marker": "<__media__>", "mtmd_prompt_whole_when_non_causal": True}
 
@@ -283,9 +335,16 @@ class FakeChild:
             raise BackendError(f"{url}: connection refused")
         if self.fail == "request":
             raise BackendRequestError("the prompt is longer than the context")
-        ids = [t for t, _ in (body.get("logit_bias") or [])] or LETTERS
-        return {"content": "A", "completion_probabilities": [{"id": ids[0], "top_probs":
-                [{"id": t, "token": "x", "prob": 1.0 / len(ids)} for t in ids]}]}
+        self.flight["now"] += 1
+        self.flight["max"] = max(self.flight["max"], self.flight["now"])
+        try:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            ids = [t for t, _ in (body.get("logit_bias") or [])] or LETTERS
+            return {"content": "A", "completion_probabilities": [{"id": ids[0], "top_probs":
+                    [{"id": t, "token": "x", "prob": 1.0 / len(ids)} for t in ids]}]}
+        finally:
+            self.flight["now"] -= 1
 
     def completions(self):
         return [(url, body) for url, body in self.calls if url.endswith("/completion")]
@@ -293,7 +352,8 @@ class FakeChild:
 
 def make_pool(count, ctx=CTX, **over):
     handles = [Handle(18081 + i) for i in range(count)]
-    children = {handle.port: FakeChild(ctx) for handle in handles}
+    flight = {"now": 0, "max": 0}
+    children = {handle.port: FakeChild(ctx, flight) for handle in handles}
     runner = StubRunner(handles)
     pool = LlamaCppPool(config(ctx=ctx, **over), FakeTokenizer(), runner=runner,
                         transport_factory=lambda url: children[int(url.rsplit(":", 1)[1])])
@@ -392,6 +452,127 @@ class LaneTest(unittest.IsolatedAsyncioTestCase):
             await lane.readout("ab", LETTERS)
         self.assertEqual(children[18081].completions(), [])
         self.assertEqual(len(children[18082].completions()), 3)
+
+    async def test_two_calls_on_one_lane_never_overlap(self):
+        pool, handles, children = self.pool(1)                   # children default to max_compute=2
+        await pool.start()
+        lane = pool.lane()
+        children[18081].delay = 0.05
+        results = await asyncio.gather(lane.readout("ab", LETTERS), lane.readout("cd", LETTERS))
+        self.assertEqual([len(result) for result in results], [2, 2])
+        self.assertEqual(children[18081].flight["max"], 1, "the child's lock must serialize its calls")
+
+    async def test_max_compute_caps_concurrent_children(self):
+        pool, handles, children = self.pool(4, max_compute=2)
+        await pool.start()
+        for child in children.values():
+            child.delay = 0.05
+        lanes = [pool.lane() for _ in range(4)]                  # four different children
+        await asyncio.gather(*(lane.readout("ab", LETTERS) for lane in lanes))
+        self.assertEqual(children[18081].flight["max"], 2, "two permits, no more")
+
+    async def test_max_compute_serializes_pinned_lanes_without_deadlock(self):
+        pool, handles, children = self.pool(2, max_compute=1)
+        await pool.start()
+        first, second = pool.lane(), pool.lane()                 # pinned to different children
+        for child in children.values():
+            child.delay = 0.03
+        await asyncio.gather(first.readout("ab", LETTERS), second.readout("cd", LETTERS))
+        self.assertEqual(children[18081].flight["max"], 1, "one permit serializes both children")
+
+    async def test_cancelled_call_cools_without_judging(self):
+        pool, handles, children = self.pool(2, request_timeout_s=0.05, max_compute=1)
+        await pool.start()
+        lane = pool.lane()                                       # child 0
+        children[18081].delay = 5.0
+        task = asyncio.create_task(lane.readout("ab", LETTERS))
+        for _ in range(200):
+            if children[18081].flight["now"] > 0:
+                break
+            await asyncio.sleep(0.001)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(pool.status()["processes"][0]["suspect"],
+                         "a cancel is the caller giving up, not the child failing")
+        self.assertEqual(pool.status()["live"], 2)
+        self.assertEqual(pool.lane_moves, 0)
+        self.assertEqual(pool.lane().backend.url, "http://127.0.0.1:18082", "a cooling child is not preferred")
+        children[18081].delay = 0.0
+        started = asyncio.get_running_loop().time()
+        await lane.readout("cd", LETTERS)                        # waits for the deferred permit release
+        elapsed = asyncio.get_running_loop().time() - started
+        self.assertGreaterEqual(elapsed, 0.03, "the GPU permit is held for the cooldown residue")
+
+    async def test_take_hands_a_cancelled_waiters_slot_on(self):
+        """A waiter cancelled *while the permit is still held* is popped cleanly on the 3.9 floor, not a lost wakeup.
+
+        This pins the orphan-keeps-waiting-and-hands-back path: the waiter's ``acquire`` task is left to finish and
+        the permit it eventually gets is returned to the semaphore, so a later ``_take`` still sees a free slot. It
+        does *not* cover the gh-90155 loss window; see ``test_take_survives_a_cancel_after_the_wakeup`` for that.
+        """
+        sem = asyncio.Semaphore(1)
+        await _take(sem)                                     # hold the only permit
+        waiter = asyncio.ensure_future(_take(sem))
+        await asyncio.sleep(0)                               # let the waiter queue its acquire
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        sem.release()                                        # the slot the cancelled waiter would have swallowed
+        await asyncio.wait_for(_take(sem), 1)                # the handed-back permit is still there; fail, do not hang
+
+    async def test_take_survives_a_cancel_after_the_wakeup(self):
+        """gh-90155: a cancel landing *after* the wakeup is delivered must not swallow the slot.
+
+        The waiter queues, ``release()`` hands it the wakeup, and only then is it cancelled — with no await between
+        the two, so the grant is pending but the waiter has not been resumed. A bare ``await primitive.acquire()``
+        loses that wakeup on the Python 3.9 floor and wedges the semaphore; ``_take`` must hand the slot back.
+        """
+        sem = asyncio.Semaphore(1)
+        await _take(sem)                                     # hold the only permit
+        waiter = asyncio.ensure_future(_take(sem))
+        await asyncio.sleep(0)                               # let the waiter queue its acquire
+        sem.release()                                        # deliver the wakeup...
+        waiter.cancel()                                      # ...then cancel before the waiter is resumed
+        await asyncio.gather(waiter, return_exceptions=True)
+        self.assertTrue(waiter.cancelled())
+        await asyncio.wait_for(_take(sem), 1)                # a lost wakeup wedges here; fail in a second, do not hang
+
+    async def test_transport_backstop_covers_two_budgets(self):
+        pool, handles, children = self.pool(1)
+        await pool.start()
+        # No public accessor for a lane's built backend; the convention allows a private touch where none exists.
+        self.assertEqual(pool._lanes[0].backend.timeout, 2 * pool.config.request_timeout_s + TRANSPORT_GRACE)
+
+    async def test_compute_timeout_marks_suspect_and_moves(self):
+        pool, handles, children = self.pool(2, request_timeout_s=0.05)
+        await pool.start()
+        lane = pool.lane()                                       # child 0
+        children[18081].delay = 0.5                              # slower than the compute budget
+        result = await lane.readout("ab", LETTERS)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(pool.lane_moves, 1)
+        self.assertTrue(pool.status()["processes"][0]["suspect"])
+        self.assertEqual(pool.status()["live"], 1)
+
+    def test_pool_constructed_outside_a_loop_is_usable(self):
+        # Regression guard for Python 3.9: a Semaphore built in __init__ binds get_event_loop()'s loop, not the one
+        # start()/asyncio.run later uses. Construct here (no running loop), then drive everything in a fresh loop.
+        pool, handles, children, runner = make_pool(2, max_compute=1)
+        for child in children.values():
+            child.delay = 0.02
+
+        async def drive():
+            await pool.start()
+            try:
+                first, second = pool.lane(), pool.lane()
+                return await asyncio.gather(first.readout("ab", LETTERS), second.readout("cd", LETTERS))
+            finally:
+                await pool.close()
+
+        results = asyncio.run(drive())
+        self.assertEqual([len(result) for result in results], [2, 2])
+        self.assertEqual(children[18081].flight["max"], 1)
 
 
 # ----------------------------------------------------------------------------- S4: runner
@@ -734,7 +915,7 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status["quant"], status["ctx"], status["size"], status["lane_moves"]),
                          ("Q8_0", CTX, 2, 1))
         self.assertEqual(set(status), {"quant", "ctx", "size", "live", "growth_stopped", "vram_free_mb",
-                                       "lane_moves", "processes"})
+                                       "lane_moves", "max_compute", "processes"})
         for entry in status["processes"]:
             self.assertEqual(set(entry), {"port", "pid", "state", "suspect", "restarts", "uptime_s"})
             self.assertIn(entry["state"], ("live", "restarting", "failed"))
@@ -797,6 +978,7 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(pool_status(Pool()), {"quant": "Q8_0", "ctx": CTX, "size": 1, "live": 0,
                                                "growth_stopped": "vram", "vram_free_mb": 812, "lane_moves": 2,
+                                               "max_compute": 2,
                                                "processes": [{"port": 18081, "pid": 4242, "state": "failed",
                                                               "suspect": False,
                                                               "restarts": 3, "uptime_s": 0}]})

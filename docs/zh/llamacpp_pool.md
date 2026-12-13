@@ -59,7 +59,8 @@ prefill 总速度与一个进程大致相同，因为瓶颈在 GPU。池在此�
 
 ## 3. 布局与边界
 
-新增子包，不修改 `backends/llamacpp.py`、`launch.py`、`pipeline.py`，也不动黄金测试：
+新增子包，不改 `backends/llamacpp.py` 的代码（它的文档字符串现在记录为什么 `cache_prompt` 必须保持 false）、
+`launch.py`、`pipeline.py`，也不动黄金测试：
 
 ```
 startlux_decide/llamacpp_pool/
@@ -105,19 +106,22 @@ prompt 对象）本来就在那里，并且有测试覆盖；把它们复制到�
 **泳道是可移动的指针，不是固定的子进程。** `lane()` 只在存活的子进程之间挑选，并返回一个池泳道对象；该对象把
 调用转发给它当前指向的存活子进程。若调用在那里失败，池会绕开它。确切规则如下：
 
-* **什么会触发迁移。** 只有 `BackendError`。`request_json`（`http.py:29-49`）在 `LLAMACPP_ATTEMPTS=1` 次尝试后，
-  把连接错误、超时以及除 200/400/413/422 之外的任何状态码都转成 `BackendError` —— 所以仅凭异常，池**无法**
-  区分"子进程死了"、"子进程超时"和"子进程在重载时回了 500"；它们都是同一个类，池也不试图分类。对以上全部迁移
-  都是安全的，因为 Instant 模型的每次调用都是无状态且确定性的（`cache_prompt=false`、固定 prompt、read-out 不
-  采样），答案不取决于由哪个子进程计算。`BackendRequestError`（422；例如 prompt 长于 `LLAMACPP_CTX`）**绝不**
-  迁移 —— 换个子进程会同样拒绝它，重试只会掩盖调用方自己的错误。
+* **什么会触发迁移。** 只有 `BackendError`。`request_json`（`http.py:29-49`）在一次尝试后
+  （池固定以 `attempts=1` 构建子进程，§5）把连接错误、超时以及除 200/400/413/422 之外的任何状态码都转成
+  `BackendError` —— 所以仅凭异常，池**无法**区分"子进程死了"、"子进程超时"和"子进程在重载时回了 500"；
+  它们都是同一个类，池也不试图分类。对以上全部迁移都是安全的，因为 Instant 模型的每次调用都是无状态且确定性的
+  （`cache_prompt=false`、固定 prompt、read-out 不采样），答案不取决于由哪个子进程计算。
+  `BackendRequestError`（422；例如 prompt 长于 `LLAMACPP_CTX`）**绝不**迁移 —— 换个子进程会同样拒绝它，
+  重试只会掩盖调用方自己的错误。
 * **迁到哪、迁几次。** 调用会依次尝试每一个尚未被标为 suspect 的存活子进程，**每个至多一次**，从失败的那个之后
-  按轮转顺序开始。连接层失败（reset、refused、exited）每次跳跃只花毫秒；某次尝试**超时**的子进程会在下一次跳跃
-  前被标为 suspect，所以链条不会回头访问它，也没有一次跳跃会超过 `LLAMACPP_REQUEST_TIMEOUT_S`。没有尝试次数
-  旋钮：外层的 `LLAMACPP_SERVE_TIMEOUT_S`（包住 `decider.decide` 的 `wait_for`，§4）约束整趟遍历。当所有存活
-  子进程都失败、或者根本没有存活进程时，调用抛出 `BackendError`（"every live child failed" / "pool has no live
-  processes"，并附上最后一次失败）→ 502（`server.py:198-200`），绝不静默等待。注意延迟后果并接受它：一次被
-  迁移的**超时**调用可能花掉两倍的 `LLAMACPP_REQUEST_TIMEOUT_S`；最坏情况由外层预算兜住。
+  按轮转顺序开始。没有可依赖的传输层重试：池以 `attempts=1` 构建每个子进程，因为在固定计算预算内对同一个子进程
+  重试只会烧掉预算、凭空制造 suspect，而跨子进程的迁移本身就是重试。连接层失败（reset、refused、exited）每次
+  跳跃只花毫秒；某次尝试**超时**的子进程会在下一次跳跃前被标为 suspect，所以链条不会回头访问它，也没有一次跳跃
+  会超过它的计算预算（`LLAMACPP_REQUEST_TIMEOUT_S`）。外层的 `LLAMACPP_SERVE_TIMEOUT_S`（包住 `decider.decide`
+  的 `wait_for`，§4）约束整趟遍历，而它砍的是**请求**、绝不是子进程：最坏情况是 `子进程数 x 预算`
+  （4 个 x 10 s = 40 s，落在 60 s 默认值内），池子长得更大时请求就只是在遍历中途被砍断。当所有存活子进程都失败、
+  或者根本没有存活进程时，调用抛出 `BackendError`（"every live child failed" / "pool has no live processes"，
+  并附上最后一次失败）→ 502（`server.py:198-200`），绝不静默等待。
 * **迁移对该子进程的影响。** 一个 `BackendError` 会把该子进程标为 suspect 并立即把它排除出 `lane()` 的挑选 ——
   这就是"死掉的子进程立刻离开存活集合"在运维上的全部含义。它到底是死了还是仅仅卡住，则是 runner 的事：
   `poll()` 显示已退出 → 按退避重启（§8）；进程还活着 → 它保持 suspect 直到某次探针通过。
@@ -129,10 +133,25 @@ prompt 对象）本来就在那里，并且有测试覆盖；把它们复制到�
   验证项（§11）。
 * **挑选。** `lane()` 在返回句柄之前还会检查它的 `alive()`（`poll()`），所以在两次请求之间退出的子进程，绝不会
   在 runner 约 1 s 的反应窗口内被发出去 —— 否则失败的调用会成为唯一的探测器。
-* **并发。** 指针移动是单个事件循环里的一次属性写入 —— 无需锁。淘汰分组读在同一个泳道对象上并发执行
-  （`pipeline.py:324`）；每次失败的读各自重试、各自迁移，所以一个正在死亡的子进程可能为同一个问题累计多次
-  `lane_moves`，而迁移后的读会在新子进程唯一的 slot 上串行（`--parallel 1`）。迁移之后，同一问题在其剩余的
-  read-out 期间保持钉在新子进程上。
+* **两个时钟，各有一个归属。** `LLAMACPP_REQUEST_TIMEOUT_S` 是**计算**预算：时钟从子进程真正开始计算时起算
+  （调用先拿到该子进程的锁与一个 GPU 许可，两者都在计时之外），并且只有它能判子进程死。
+  `LLAMACPP_SERVE_TIMEOUT_S` 是 `server.py` 里的**请求**预算：它回 504 + `Retry-After`，绝不标记子进程 ——
+  排在别人的调用后面是调度事实，不是进程有病。
+* **并发。** 指针移动是单个事件循环里的一次属性写入。在途工作由两件事约束。其一，一个子进程同一时刻只算一个：
+  每次尝试都持有该子进程的 `asyncio.Lock`，与它唯一的 `--parallel 1` slot 对齐，于是第二个调用在 Python 里排队，
+  而不是排进 llama.cpp 里，计算时钟量的也就是计算而不是排队。其二，一个池级信号量给出 `LLAMACPP_MAX_COMPUTE`
+  （默认 2）个许可：一张 GPU 会时间片轮转它上面所有子进程，让四个同时算只会让每个大约慢四倍、总吞吐不变 ——
+  此时固定的 10 s 预算就开始误杀健康子进程。不变量是：先锁后许可，两者都在计时之外获取；许可先于锁释放；
+  任何一跳都不跨着继续持有。
+  同一个问题的淘汰分组读（`pipeline.py:324`）共用它的泳道，所以现在在该子进程上**依次**执行
+  （`N x 单次` 而不是 `max`）；每次失败的读仍然各自迁移，所以一个正在死亡的子进程可能为同一个问题累计多次
+  `lane_moves`，迁移之后同一问题保持钉在新子进程上。
+* **取消不是判决。** 504 会取消在途调用，但 socket 关闭后 llama.cpp 仍会继续算。因此池只把该泳道记为
+  `cooling_until = started_at + budget`，把它的 GPU 许可扣到这段残余时间过去为止（延迟释放才是"两个在算"的
+  诚实记账），**不**标记 suspect。`lane()` 优先挑已过冷却的子进程；当所有存活子进程都在冷却时，挑最早解冻的那个：
+  冷却是偏好，绝不是拒绝。已钉选的问题无法重新挑道，所以 `_call` 把该次尝试的预算加上已知残余
+  （`cooling_until - now`），而不是把上一次的残留算到新调用头上。同一个 `PoolLane` 上的两个并发调用可能写回
+  过期的 `_index`（指针在拿锁之前读取）；这是良性的，因为每次尝试使用子进程前都会重新检查 `suspect`/`alive()`。
 
 这只有在 Instant 目录从不生成的前提下才安全：`cmd_serve` 拒绝在 Instant 目录上启用思考模式（`cli.py:196`），
 pipeline 也按请求拒绝（`pipeline.py:245-246`），所以只有 `readout` 会运行。如果这个池哪天被指向一个思考目录，
@@ -228,14 +247,15 @@ argparse 的 choices 元组校验 `BACKEND`；`load_config` 校验 `LLAMACPP_*` 
 | `LLAMACPP_QUANT` | **必需** | 仅作标签；会对照 GGUF 文件名校验（文件名必须包含它） |
 | `LLAMACPP_CTX` | `16384` | `--ctx-size`；更长的 prompt 会被拒绝，绝不截断 |
 | `LLAMACPP_BATCH` | 等于 `LLAMACPP_CTX` | `-b` 与 `-ub`；micro-batch 必须容得下最长的 prompt |
-| `LLAMACPP_GPU` | 未设置 | 若设置，则作为 `CUDA_VISIBLE_DEVICES` 导出给子进程（`launch.py` 的模式）；不使用 `--device`（它的值是像 `CUDA0` 这样的设备名，不是索引） |
+| `LLAMACPP_GPU` | 未设置 | 若设置，则作为 `CUDA_VISIBLE_DEVICES` 导出给子进程（`launch.py` 的模式），**同时**是增长规则读取空闲显存的那张卡（取其第一个索引）；不使用 `--device`（它的值是像 `CUDA0` 这样的设备名，不是索引） |
 | `LLAMACPP_BASE_PORT` | `18081` | 第一个进程的端口；后续依次加 1、2、… |
 | `LLAMACPP_MAX_PROCS` | `0` | 硬上限；`0` 表示"由显存决定" |
 | `LLAMACPP_VRAM_RESERVE_MB` | `1024` | 留给驱动和卡上其它东西的空闲内存 |
 | `LLAMACPP_READY_TIMEOUT_S` | `90` | 到此时仍未就绪的进程视为启动失败 |
-| `LLAMACPP_REQUEST_TIMEOUT_S` | `180` | 单次引擎调用：每条泳道的 `LlamaCppBackend.timeout`（aiohttp session 总计） |
-| `LLAMACPP_SERVE_TIMEOUT_S` | `600` | 整个请求，即 `wait_for` 预算；超时则返回 504 |
-| `LLAMACPP_ATTEMPTS` | `1` | 每条泳道的 `LlamaCppBackend.attempts`：对**同一个**子进程的重试。跨子进程的恢复是泳道的迁移（§3、§8），所以更大的值只会推迟迁移；除非在测量，否则保持 1。 |
+| `LLAMACPP_REQUEST_TIMEOUT_S` | `10` | 单次引擎调用的**计算**预算：时钟从子进程开始计算时起算（先拿到锁与 GPU 许可），并且只有它能判子进程死（§3、§8）。这张卡约 3.7K tok/s，10 s 约合 37K prompt token —— 若把 `LLAMACPP_CTX` 提到远高于 16K，需要相应加大 |
+| `LLAMACPP_SERVE_TIMEOUT_S` | `60` | 整个请求，即 `wait_for` 预算；超时返回 504 带 `Retry-After`，**不判任何子进程**。它必须覆盖最慢的可接受请求（7 个问题 x 11K token 约合 20 s 的 GPU 计算）加上排队等待 |
+| `LLAMACPP_MAX_COMPUTE` | `2` | 同一时刻允许计算的子进程数上限：一张 GPU 会时间片轮转它们，所以更大的值只会让每个更慢、总吞吐不变。`1` 表示完全串行；只有多卡时才需要调大 |
+| `LLAMACPP_ATTEMPTS` | `1` | 独立 `llamacpp` 后端的 `LlamaCppBackend.attempts`；池始终以 1 构建它的子进程，因为在固定计算预算内对同一子进程重试只会烧掉预算，跨子进程恢复靠泳道迁移（§3、§8） |
 | `LLAMACPP_RESTART_LIMIT` | `3` | 连续失败多少次后，进程被标红并任其宕着 |
 | `LLAMACPP_PROBE_INTERVAL_S` | `15` | 对 suspect 子进程做后台重新准入探测的间隔秒数；`0` 禁用探针（§3） |
 | `LLAMACPP_BACKOFF_S` | `1,2,4` | 每次重启尝试前的延迟，按秒数列表解析 |
@@ -334,8 +354,10 @@ while max_procs == 0 or len(procs) < max_procs:
     costs.append(vram_of(new child's pid))     # its own VRAM, measured once, after readiness
 ```
 
-* `free_mb()` —— 设备空闲内存，即 `nvidia-smi --query-gpu=memory.free` 报告的数值（总量减去所有计算应用）：由它
-  决定"放得下还是放不下"，所以卡上的其它东西（驱动、其它任务）会被自动计入。
+* `free_mb()` —— `LLAMACPP_GPU` 指定的那张卡（取其第一个索引）的空闲内存；未设置时读第一张可见卡。数值即
+  `nvidia-smi --query-gpu=index,memory.free` 报告的（总量减去所有计算应用）：由它决定"放得下还是放不下"，所以
+  卡上的其它东西（驱动、其它任务）会被自动计入。配置的索引在 `nvidia-smi` 输出里不存在时直接报错，不会回退到
+  GPU 0。
 * `vram_of(pid)` —— `nvidia-smi --query-compute-apps=pid,used_memory`：**子进程自己的**分配量。这取代了草稿里的
   "全局空闲内存的上次测量增量"，后者把子进程的开销与卡上无关进程的波动（以及驱动自身的漂移）混在一起。按 PID
   统计是同一个数字但没有噪声；全局增量只保留为驱动不报告 PID 时的兜底。子进程是相同的，所以 `max(costs)` ≈
@@ -360,13 +382,14 @@ while max_procs == 0 or len(procs) < max_procs:
 | 目标端口已被占用 | 绝不连接已存在的监听者；第一个进程：中止，后续：停止增长 | `growth_stopped: "port busy"` 或退出码 1 |
 | 服务过程中进程崩溃 | 按 1/2/4 s 退避重启；重启按泳道串行，绝不同时启动两个 | `restarts` 计数器，`state: "restarting"` |
 | 连续 3 次失败 | 任其宕着，不再重试 | `/pool/status` 中 `state: "failed"` |
-| 引擎调用超过 `LLAMACPP_REQUEST_TIMEOUT_S` | 子进程被标为 suspect，调用迁移到下一个存活子进程（§3）；只有当所有存活子进程都试过或一个不剩时才以 502 失败 | 带 URL 与耗时的日志行；`lane_moves` 上升 |
+| 引擎调用超过它的计算预算（`LLAMACPP_REQUEST_TIMEOUT_S`） | 子进程被标为 suspect，调用迁移到下一个存活子进程（§3）；只有当所有存活子进程都试过或一个不剩时才以 502 失败。预算从子进程开始计算时起算，所以排队永远不会触发它 | 带 URL 与耗时的日志行；`lane_moves` 上升 |
 | 请求期间子进程退出 | 调用失败一次；泳道把该子进程标为 suspect，把问题迁到另一个存活子进程并在那里重试，所以只要还有存活子进程，请求就不会失败。答案不变：这些调用是无状态且确定性的。suspect 子进程立刻退出挑选（且 `alive()` 会跳过它，§3），所以它重启期间新问题不会到达它 | `/pool/status` 中的 `lane_moves` 计数器，一行同时写下两个端口的日志 |
 | 重启与在途调用竞争 | 只要还有其它存活子进程就没有 502：泳道迁移并**留在**新子进程上直到该问题结束（钉选跟随迁移） | 死亡子进程上的 `restarts`，池上的 `lane_moves` |
 | 子进程卡死（在监听，不应答） | 直到某次调用在它上面超时才暴露（最多一个调用方付出 `LLAMACPP_REQUEST_TIMEOUT_S` 延迟）；随后标 suspect + 后台探针（§3）；某次探针 read-out 通过后回到存活集合 | 其端口上的超时与 `lane_moves` |
 | 重启后的子进程 | 只有在通过与启动时相同的就绪门禁（`/health` + `/props`，§6）后才重新进入存活集合 | `/pool/status` 中状态回到 `live` |
 | 没有存活子进程，或每个存活子进程都调用失败 | `BackendError` → 502（"every live child failed" / "pool has no live processes"）；绝不由死掉或半加载的子进程应答请求，也没有任何请求在静默等待 | 502 |
-| 整个请求超过 `LLAMACPP_SERVE_TIMEOUT_S` | 504 带 `Retry-After`；被取消请求的子进程在生成结束时释放 slot（§4） | 访问日志行 |
+| 整个请求超过 `LLAMACPP_SERVE_TIMEOUT_S` | 504 带 `Retry-After`；**不判任何子进程** —— 请求只是耗尽了墙钟时间，这不说明某个子进程有病。被取消的调用会让子进程继续算（§3），所以每条泳道按一个计算预算冷却 | 访问日志行 |
+| 调用被 504 或客户端取消 | 泳道的 `cooling_until = started_at + budget`；它的 GPU 许可扣到这段残余过去为止；不是 suspect，也不增加 `lane_moves`；期间 `lane()` 优先挑别的子进程（§3） | 504 请求日志行；无 suspect、无 `lane_moves` |
 | prompt 长于 `LLAMACPP_CTX` | llama-server 拒绝；请求得到 422 与其原因 | `BackendRequestError` 路径 |
 | 增长或服务期间按下 Ctrl-C | `pool.start()` 对任何异常的自身清理，加上 `cmd_serve` 的 `finally`：向每个子进程发 SIGINT，等 5 s，其余的 SIGKILL | GPU 上不留下任何东西 |
 
@@ -385,7 +408,7 @@ runner 究竟如何发现崩溃：runner 里有一个监督任务，大约每秒
 
 ```json
 {
-  "quant": "Q8_0", "ctx": 16384, "size": 10, "live": 9,
+  "quant": "Q8_0", "ctx": 16384, "size": 10, "live": 9, "max_compute": 2,
   "growth_stopped": "vram", "vram_free_mb": 812, "lane_moves": 2,
   "processes": [
     {"port": 18081, "pid": 4242, "state": "live", "suspect": false, "restarts": 0, "uptime_s": 512},
@@ -403,7 +426,8 @@ runner 究竟如何发现崩溃：runner 里有一个监督任务，大约每秒
 要垮了"的数字 —— 而某个端口上同时出现超时与 `lane_moves`，就是卡死子进程的样子。
 
 没有 `planned` 大小：增长是自适应的，所以字段是已启动的大小与增长停止的原因。`vram_free_mb` 是该端点每个请求
-一次 `nvidia-smi` 调用；每个子进程的数字不在这里重新测量（它们在增长时测量过一次，§7）。
+一次 `nvidia-smi` 调用；每个子进程的数字不在这里重新测量（它们在增长时测量过一次，§7）。`max_compute` 是
+"同一时刻最多几个子进程在算"的配置上限（§3）：它解释了为什么 `live` 大于在途问题数时，请求仍可能需要等待。
 
 `/health` 保持现状；池不往那里加任何东西。
 
@@ -512,8 +536,16 @@ S5 仅用标准库（runner 用 `urllib` 探测，与 `launch.py` 一样）；S3
 * **卡死的子进程在被调用撞上之前不可见**：一个 `--parallel 1` slot 挂起时 `/health` 仍是 200，所以最多要花掉
   一个调用方 `LLAMACPP_REQUEST_TIMEOUT_S` 的延迟才能发现（§3、§8）。研究阶段接受；可见症状是该端口上的超时与
   `lane_moves`。
-* **迁移后的并发分组读会在一个子进程的 slot 上串行**：一个有多个淘汰分组的问题在迁移后可能等上好几个
-  `LLAMACPP_REQUEST_TIMEOUT_S`（§3）；`LLAMACPP_SERVE_TIMEOUT_S` 约束整个请求。
+* **淘汰分组读会在该问题的泳道上依次执行**：每子进程一把锁让它们一个接一个跑（`N x 单次` 而不是 `max`），
+  所以宽问题的首轮要花 N 个预算；`LLAMACPP_SERVE_TIMEOUT_S` 约束整个请求。把一个问题分组摊到多个子进程会破坏
+  pipeline 依赖的钉选，因此接受而非修复。
+* **10 s 计算预算与这张卡看到的 prompt 体量绑定**：约 3.7K tok/s x 10 s 约合 37K token，是 16K 上下文的约 2.3 倍，
+  今天安全 —— 但若 `LLAMACPP_CTX` 远高于 16K，每次调用都会超时并开始误杀健康子进程。这个键就是旋钮，没有
+  推导出来的默认值。
+* **迁移链可能超出请求预算**：`子进程数 x 预算`（4 x 10 s = 40 s）落在 60 s 默认值内，但池子长到约 6 个以上时，
+  遍历会被 504 从中间砍断。这是设计形态（504、不误杀），也是两个时钟必须分开的原因。
+* **探针绕过锁与许可**：runner 的重新准入 read-out 直连子进程，所以它可能排在一个被迁移的调用后面，从而丢掉
+  自己的 5 s 上限。后果很轻：子进程只是再 suspect 一个探针间隔，而不是立刻回归。
 
 ## 13. 审计修订
 
@@ -806,3 +838,36 @@ patch 0003 在真实图片调用上起了作用。Q4_K_M 的答案略有偏移�
 `/pool/status` 报告 `size 1, live 1, quant Q8_0, ctx 16384`，示例客户端返回同样的三个答案，子进程日志以新的
 头部与 `pid=` 行开始，而上一轮运行的 23 行仍在，Ctrl-C 后 `nvidia-smi` 停在 14,912 MiB 空闲。该 commit 状态
 下的完整测试套件：`Ran 380 tests … OK (skipped=118)`。
+
+## 19. 修订 3 —— 两个时钟（2026-12-12）
+
+第一版每次调用只有一个 3 s 的 HTTP 超时，从调用离开池子那一刻起算。在本机用 11K token 的 state 加一张
+256x256 图片（运维方的典型请求）实测：一次调用单独就要 **2.9 s**（约 1177 tok/s），而一个三个问题的请求
+**6.1 s 后回 502**、把四个子进程全判成 suspect —— 因为每个调用排队的时间都记在了它自己的预算上。缺陷在时钟的
+归属，不在池子的大小。
+
+改动（§3、§5、§8）：
+
+* `LLAMACPP_REQUEST_TIMEOUT_S` 变成每次调用的**计算**预算（默认 10 s），也是唯一判子进程死的东西；
+  `LLAMACPP_SERVE_TIMEOUT_S`（默认 60 s）只回 504，绝不标记子进程。
+* 一个子进程同一时刻只算一个（每泳道一把锁，与 `--parallel 1` 对齐），计算时钟量的才是计算；每个在算的子进程
+  占一个 GPU 许可（`LLAMACPP_MAX_COMPUTE`，默认 2），固定预算才诚实 —— 四个子进程同时算只是在一张 GPU 上
+  时间片轮转，总吞吐不变、每个更慢。
+* 被取消的调用（504，或客户端放弃）让该泳道冷却一个预算，并把这期间的 GPU 许可扣住；它永远不是 suspect。
+* 池以 `attempts=1` 构建子进程：固定预算内的传输层重试只会凭空制造 suspect。
+
+本机验收（4 个子进程、Q4_K_M、16K 上下文、`max_compute=2`；11K token state 加一张图，开启 `return_details`）：
+
+| 请求 | 墙钟 | 服务端 `timing_ms.wall` | 结果 |
+|---|---|---|---|
+| 1 个问题 | 2.82 s | 2813 ms | 200 |
+| 3 个问题 | 8.35 s | 8352 ms | 200（旧的 3 s 预算下是 6.1 s 回 502） |
+| 7 个问题 | 18.88 s | 18874 ms | 200 |
+| 2 个 7 问 + 1 个 1 问，同时打 | 整块 40.6 s | 每个请求 21.9–38.0 s | 全部 200 |
+
+前后 `lane_moves` 都是 0，`/pool/status` 都是 `live 4/4`、无 suspect —— 包括那个曾经把池子打崩的并发块。数字和
+算术一致：这张卡上一个问题约 2.7 s GPU，所以 7 个问题约 19 s、15 个排队问题约 40 s。池子不能让一张 GPU 变快，
+它只让等待有上界、判决更诚实。两个 7 问请求后面的一个 1 问请求要等轮到自己（上表并发块里 40.6 s）：这是
+GPU 饱和时的先进先出，不是配置错误。改动后的完整测试：`Ran 394 tests … OK (skipped=118)`。两个门禁修复都有
+"回退即失败"的测试钉住：兜底值一条，以及一个时序覆盖 gh-90155 真实丢失窗口的取消测试（在 Python 3.9.23 上把
+`_take` 换成裸 `acquire` 会让信号量卡死，该测试 1 秒内失败）。

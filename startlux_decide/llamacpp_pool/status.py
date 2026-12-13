@@ -13,6 +13,7 @@ details ``/health`` hides), but the shape is fixed here so the pool and the runn
                          re-measured (they were measured once at growth);
 ``lane_moves``           moved **calls**, not questions: a knock-out group that hits a dying child can move several
                          calls of one question;
+``max_compute``          the cap on children computing at once (``LLAMACPP_MAX_COMPUTE``), from ``PoolConfig``;
 ``processes``            per child ``port``, ``pid``, ``state`` (``live``/``restarting``/``failed``), ``suspect``
                          (the routing fact behind a lowered ``live``, so a wedge is diagnosable and not just a
                          smaller count), ``restarts`` and ``uptime_s`` (0 unless the child is live).
@@ -44,6 +45,7 @@ def pool_status(pool) -> dict:
         "growth_stopped": pool.growth_stopped,
         "vram_free_mb": pool.vram_free_mb(),
         "lane_moves": pool.lane_moves,
+        "max_compute": pool.config.max_compute,
         "processes": [{"port": child.port, "pid": child.pid, "state": child.state,
                        "suspect": bool(getattr(child, "suspect", False)),
                        "restarts": child.restarts, "uptime_s": child.uptime_s} for child in children],

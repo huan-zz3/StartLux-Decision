@@ -62,7 +62,8 @@ not just a fan-out of one process over several.
 
 ## 3. Layout and boundaries
 
-New subpackage, no edits to `backends/llamacpp.py`, `launch.py`, `pipeline.py` or the golden test:
+New subpackage, no code edits to `backends/llamacpp.py` (its docstring now records why `cache_prompt` stays false),
+`launch.py`, `pipeline.py` or the golden test:
 
 ```
 startlux_decide/llamacpp_pool/
@@ -112,7 +113,8 @@ object; the object forwards to whichever live child it currently points at. When
 around it. The exact rule:
 
 * **What moves.** Only `BackendError`. `request_json` (`http.py:29-49`) turns a connection error, a timeout and any
-  status other than 200/400/413/422 into `BackendError` after `LLAMACPP_ATTEMPTS=1` try — so from the exception
+  status other than 200/400/413/422 into `BackendError` after one try (the pool builds its children with `attempts=1`,
+  §5) — so from the exception
   alone the pool *cannot* tell "child died" from "child timed out" from "child answered 500 while reloading"; they
   are all one class, and the pool does not try to classify them. A move is safe for all of them because every call
   of the Instant model is stateless and deterministic (`cache_prompt=false`, fixed prompt, no sampling for a
@@ -120,14 +122,16 @@ around it. The exact rule:
   prompt longer than `LLAMACPP_CTX`) is **never** moved — another child would refuse it identically, and retrying
   would hide the caller's own error.
 * **Where to, and how often.** The call tries every live child that is not yet suspect, **at most once each**, in
-  round-robin order starting after the failed one. A connection-level failure (reset, refused, exited) costs
-  milliseconds per hop; a child whose attempt *times out* is marked suspect before the next hop, so the chain
-  cannot revisit it and no hop costs more than `LLAMACPP_REQUEST_TIMEOUT_S`. There is no attempt-count knob: the
-  outer `LLAMACPP_SERVE_TIMEOUT_S` (`wait_for` around `decider.decide`, §4) bounds the whole walk. When every live
+  round-robin order starting after the failed one. There is no transport-level retry to hide behind: the pool builds
+  every child with `attempts=1`, because a retry against the same child inside a fixed compute budget only burns that
+  budget and manufactures a suspect, while the cross-child move already is the retry. A connection-level failure
+  (reset, refused, exited) costs milliseconds per hop; a child whose attempt *times out* is marked suspect before the
+  next hop, so the chain cannot revisit it and no hop costs more than its compute budget
+  (`LLAMACPP_REQUEST_TIMEOUT_S`). The outer `LLAMACPP_SERVE_TIMEOUT_S` (`wait_for` around `decider.decide`, §4) bounds
+  the whole walk, and it cuts the *request*, never a child: the worst case is `children x budget` (4 children x 10 s =
+  40 s, inside the 60 s default), and a pool that grew past that simply gets its request cut mid-walk. When every live
   child has failed, or none is live, the call raises `BackendError` ("every live child failed" / "pool has no live
-  processes", naming the last failure) → 502 (`server.py:198-200`), never a silent wait. Note the latency
-  consequence and accept it: a moved **timed-out** call can cost `LLAMACPP_REQUEST_TIMEOUT_S` twice; the outer
-  budget is what stops the worst case.
+  processes", naming the last failure) → 502 (`server.py:198-200`), never a silent wait.
 * **What a move does to the child.** A `BackendError` marks the child suspect and excludes it from `lane()` picks
   at once — that is the whole operational meaning of "the dead child leaves the live set at once". Whether it is
   dead or merely wedged is then the runner's business: `poll()` shows an exit → restart with backoff (§8); the
@@ -142,11 +146,29 @@ around it. The exact rule:
 * **Picking.** `lane()` also checks the handle's `alive()` (`poll()`) before returning it, so a child that exited
   between two requests is never handed out within the runner's ~1 s reaction window — a failed call would
   otherwise be the only detector.
-* **Concurrency.** The pointer move is one attribute write inside a single event loop — no locks needed. The
-  knock-out group reads run concurrently on one lane object (`pipeline.py:324`); each failed read retries and moves
-  independently, so one dying child can count several `lane_moves` for one question, and the moved reads serialize
-  on the new child's single slot (`--parallel 1`). After the move the same question stays pinned to the new child
-  for its remaining read-outs.
+* **Two clocks, one owner each.** `LLAMACPP_REQUEST_TIMEOUT_S` is a **compute** budget: it starts when the child
+  actually starts computing (the call takes the child's lock and a GPU permit first, both outside the timing), and it
+  is the only thing that judges a child. `LLAMACPP_SERVE_TIMEOUT_S` is the **request** budget in `server.py`: it
+  answers 504 with `Retry-After` and never marks a child — waiting behind another call is a scheduling fact, not a
+  sick process.
+* **Concurrency.** The pointer move is one attribute write inside a single event loop. Two things bound the work in
+  flight. One call per child: every attempt holds that child's `asyncio.Lock`, which matches its single
+  `--parallel 1` slot, so a second call queues in Python instead of inside llama.cpp and the compute clock measures
+  compute rather than queueing. And one pool-wide semaphore of `LLAMACPP_MAX_COMPUTE` (default 2) permits: one GPU
+  time-slices every child on it, so letting four compute at once makes each about four times slower at the same total
+  throughput — and a fixed 10 s budget would then kill healthy children. The invariants are: lock then permit, both
+  acquired outside the timing; the permit released before the lock; neither held across a move.
+  Knock-out group reads (`pipeline.py:324`) of one question share its lane, so they now run **one after another** on
+  that child (`N x per call` instead of `max`); each failed read still moves independently, so one dying child can
+  count several `lane_moves` for one question, and after the move the same question stays pinned to the new child.
+* **Cancellation is not a verdict.** The 504 cancels the in-flight calls, but llama.cpp does not stop computing when
+  the socket closes. The pool therefore sets that lane's `cooling_until = started_at + budget`, keeps its GPU permit
+  until the residue has passed (the deferred release is what keeps "two computing" honest), and does **not** mark it
+  suspect. `lane()` prefers a child past its cooldown and, when every live child is cooling, picks the one that frees
+  first: cooling is a preference, never a refusal. A pinned question cannot be re-picked, so `_call` extends that
+  attempt's budget by the known residue (`cooling_until - now`) instead of charging the leftover to the new call. Two
+  concurrent calls on one `PoolLane` may write back a stale `_index` (the pointer is read before the lock); it is
+  benign, because each attempt re-checks `suspect`/`alive()` before using the child.
 
 This is safe only because Instant folders never generate: `cmd_serve` refuses a thinking mode on an Instant folder
 (`cli.py:196`) and the pipeline refuses it per request (`pipeline.py:245-246`), so only `readout` runs. If this pool
@@ -257,14 +279,15 @@ Parsing rules (deliberately minimal, no new dependency):
 | `LLAMACPP_QUANT` | **required** | label only; validated against the GGUF file name (the file name must contain it) |
 | `LLAMACPP_CTX` | `16384` | `--ctx-size`; a longer prompt is refused, never truncated |
 | `LLAMACPP_BATCH` | equal to `LLAMACPP_CTX` | `-b` and `-ub`; the micro-batch must hold the longest prompt |
-| `LLAMACPP_GPU` | unset | if set, exported as `CUDA_VISIBLE_DEVICES` for the children (the `launch.py` pattern); `--device` is not used (its value is a device name like `CUDA0`, not an index) |
+| `LLAMACPP_GPU` | unset | if set, exported as `CUDA_VISIBLE_DEVICES` for the children (the `launch.py` pattern) **and** the GPU whose free memory the growth rule reads (its first index); `--device` is not used (its value is a device name like `CUDA0`, not an index) |
 | `LLAMACPP_BASE_PORT` | `18081` | first process' port; the next ones add 1, 2, … |
 | `LLAMACPP_MAX_PROCS` | `0` | hard cap; `0` means "VRAM decides" |
 | `LLAMACPP_VRAM_RESERVE_MB` | `1024` | memory kept free for the driver and anything else on the card |
 | `LLAMACPP_READY_TIMEOUT_S` | `90` | a process that has not become ready by then is a failed start |
-| `LLAMACPP_REQUEST_TIMEOUT_S` | `180` | one engine call: the `LlamaCppBackend.timeout` (aiohttp session total) of every lane |
-| `LLAMACPP_SERVE_TIMEOUT_S` | `600` | whole request, the `wait_for` budget; a request that runs over gets 504 |
-| `LLAMACPP_ATTEMPTS` | `1` | `LlamaCppBackend.attempts` of every lane: retries against the **same** child. Cross-child recovery is the lane's move (§3, §8), so a larger value only delays the move; keep it at 1 unless measuring. |
+| `LLAMACPP_REQUEST_TIMEOUT_S` | `10` | one engine call's **compute** budget: the clock starts when the child starts computing (lock and GPU permit taken first), and this is the only timeout that judges a child (§3, §8). 10 s is about 37K prompt tokens at this card's ~3.7K tok/s — raise it if `LLAMACPP_CTX` goes far above 16K |
+| `LLAMACPP_SERVE_TIMEOUT_S` | `60` | whole request, the `wait_for` budget; a request that runs over gets 504 with `Retry-After` and **no child is judged**. It must cover the slowest accepted request (7 questions x 11K tokens is ~20 s of GPU work) plus queue wait |
+| `LLAMACPP_MAX_COMPUTE` | `2` | how many children may compute at once: one GPU time-slices them, so more only makes each slower at the same total throughput. `1` is fully serial; raise it only with more GPUs |
+| `LLAMACPP_ATTEMPTS` | `1` | `LlamaCppBackend.attempts` for the standalone `llamacpp` backend; the pool always builds its children with 1, because a retry against the same child inside a fixed compute budget only burns that budget, and cross-child recovery is the lane's move (§3, §8) |
 | `LLAMACPP_RESTART_LIMIT` | `3` | consecutive failures before a process is marked red and left down |
 | `LLAMACPP_PROBE_INTERVAL_S` | `15` | seconds between background re-admission probes of a suspect child; `0` disables the probe (§3) |
 | `LLAMACPP_BACKOFF_S` | `1,2,4` | delay before each restart attempt, parsed as a list of seconds |
@@ -370,9 +393,10 @@ while max_procs == 0 or len(procs) < max_procs:
     costs.append(vram_of(new child's pid))     # its own VRAM, measured once, after readiness
 ```
 
-* `free_mb()` — the device's free memory as `nvidia-smi --query-gpu=memory.free` reports it (total minus every
-  compute app): this is what decides "fits or not", so anything else on the card (driver, other jobs) is accounted
-  for automatically.
+* `free_mb()` — the free memory of the GPU `LLAMACPP_GPU` names (its first index), or of the first visible GPU when it
+  is unset, as `nvidia-smi --query-gpu=index,memory.free` reports it (total minus every compute app): this is what
+  decides "fits or not", so anything else on the card (driver, other jobs) is accounted for automatically. A
+  configured index that `nvidia-smi` does not list is an error, not a fallback to GPU 0.
 * `vram_of(pid)` — `nvidia-smi --query-compute-apps=pid,used_memory`: the **child's own** allocation. This replaces
   the draft's "last measured delta of global free", which mixed the child's cost with the fluctuation of unrelated
   processes on the card (and with the driver's own drift). Per-PID is the same number without the noise; the
@@ -399,13 +423,14 @@ acceptance run and are not asserted in code.
 | target port already in use | never connect to the pre-existing listener; first process: abort, later: stop growth | `growth_stopped: "port busy"` or exit 1 |
 | process crashes while serving | restart with 1/2/4 s backoff; restarts are serialized per lane, never two starts at once | `restarts` counter, `state: "restarting"` |
 | 3 consecutive failures | leave it down, do not retry | `state: "failed"` in `/pool/status` |
-| engine call exceeds `LLAMACPP_REQUEST_TIMEOUT_S` | the child is marked suspect and the call moves to the next live child (§3); it fails with 502 only when every live child was tried or none is left | log line with the URL and the elapsed time; rising `lane_moves` |
+| engine call exceeds its compute budget (`LLAMACPP_REQUEST_TIMEOUT_S`) | the child is marked suspect and the call moves to the next live child (§3); it fails with 502 only when every live child was tried or none is left. The budget starts when the child computes, so queueing never triggers it | log line with the URL and the elapsed time; rising `lane_moves` |
 | child exits during a request | the call fails once; the lane marks that child suspect, moves the question to another live child and retries there, so the request is not failed while a child is live. The answer does not change: the calls are stateless and deterministic. The suspect child leaves the picks at once (and `alive()` skips it, §3), so new questions never reach it while it restarts | `lane_moves` counter in `/pool/status`, one log line naming both ports |
 | restart racing with an in-flight call | no 502 while another child is live: the lane moves and **stays** on the new child for the rest of that question (the pinning follows the move) | `restarts` on the dead child, `lane_moves` on the pool |
 | child wedged (listening, not answering) | invisible until a call times out on it (up to `LLAMACPP_REQUEST_TIMEOUT_S` of one caller's latency); then suspect + background probe (§3); back into the live set when a probe read-out passes | timeouts and `lane_moves` on its port |
 | restarted child | re-enters the live set only after the same readiness gate as at start-up (`/health` + `/props`, §6) | state back to `live` in `/pool/status` |
 | no live child, or every live child failed the call | `BackendError` → 502 ("every live child failed" / "pool has no live processes"); no request is answered by a dead or half-loaded child and none waits silently | 502 |
-| whole request exceeds `LLAMACPP_SERVE_TIMEOUT_S` | 504 with `Retry-After`; the cancelled request's child frees its slot when the generation ends (§4) | access log line |
+| whole request exceeds `LLAMACPP_SERVE_TIMEOUT_S` | 504 with `Retry-After`; **no child is judged** — the request ran out of wall clock, which says nothing about a child. The cancelled calls leave their children computing (§3), so each lane cools for one compute budget | access log line |
+| a call is cancelled by the 504 or by the client | the lane's `cooling_until = started_at + budget`; its GPU permit is held until that residue has passed; not suspect, no `lane_moves`; `lane()` prefers another child meanwhile (§3) | request log line with 504; no suspect and no `lane_moves` |
 | prompt longer than `LLAMACPP_CTX` | llama-server refuses; the request gets 422 with its reason | `BackendRequestError` path |
 | Ctrl-C during growth or serving | `pool.start()`'s own cleanup on any exception plus `cmd_serve`'s `finally`: SIGINT to every child, wait 5 s, SIGKILL the rest | nothing left on the GPU |
 
@@ -425,7 +450,7 @@ are configured, `/pool/status` requires one; without keys configured it is open 
 
 ```json
 {
-  "quant": "Q8_0", "ctx": 16384, "size": 10, "live": 9,
+  "quant": "Q8_0", "ctx": 16384, "size": 10, "live": 9, "max_compute": 2,
   "growth_stopped": "vram", "vram_free_mb": 812, "lane_moves": 2,
   "processes": [
     {"port": 18081, "pid": 4242, "state": "live", "suspect": false, "restarts": 0, "uptime_s": 512},
@@ -446,7 +471,8 @@ wedged child looks like.
 
 There is no `planned` size: growth is adaptive, so the fields are the started size and the reason growth stopped.
 `vram_free_mb` is one `nvidia-smi` call per request of the endpoint; the per-child numbers are not re-measured here
-(they were measured once at growth, §7).
+(they were measured once at growth, §7). `max_compute` is the configured cap on children computing at once (§3): it
+explains why a request can wait even when `live` is larger than the number of questions in flight.
 
 `/health` keeps its current shape; the pool adds nothing there.
 
@@ -566,8 +592,19 @@ The existing suite must stay green (`python3 -m unittest -v`), and the new tests
 * **A wedged child is invisible until a call hits it**: `/health` stays 200 while the one `--parallel 1` slot
   hangs, so up to one `LLAMACPP_REQUEST_TIMEOUT_S` of one caller's latency is spent finding out (§3, §8). Accepted
   at research stage; the visible symptom is timeouts and `lane_moves` on that port.
-* **Moved concurrent group reads serialize on one child's slot**: a question with many knock-out groups can wait
-  several `LLAMACPP_REQUEST_TIMEOUT_S` after a move (§3); `LLAMACPP_SERVE_TIMEOUT_S` bounds the whole request.
+* **Knock-out group reads serialize on the question's lane**: the per-child lock makes them run one after another
+  (`N x per call` instead of `max`), so a wide question's first pass costs N budgets; `LLAMACPP_SERVE_TIMEOUT_S`
+  bounds the request. Spreading a question's groups over several children would break the pinning the pipeline relies
+  on, so this is accepted rather than fixed.
+* **The 10 s compute budget is tied to the prompt sizes this card sees**: ~3.7K tok/s x 10 s is ~37K tokens, about
+  2.3x the 16K context, so it is safe today — but a run with `LLAMACPP_CTX` far above 16K will time out every call and
+  start killing healthy children. The key is the knob; there is no derived default.
+* **A move chain can outlive the request budget**: `children x budget` (4 x 10 s = 40 s) fits the 60 s default, but a
+  pool grown past ~6 children can be cut mid-walk by the 504. That is the intended shape — the request clock never
+  judges a child — and it is why the two clocks are separate.
+* **The probe bypasses the lock and the permit**: the runner's re-admission read-out talks to the child directly, so it
+  can queue behind a moved call and lose its 5 s ceiling. The consequence is mild: the child stays suspect for another
+  probe interval instead of being re-admitted.
 
 ## 13. Audit revisions
 
@@ -888,3 +925,41 @@ and the default `.env`: `/pool/status` reported `size 1, live 1, quant Q8_0, ctx
 the same three answers, the child's log began with the new header and `pid=` line while the previous run's 23 lines
 were still there, and Ctrl-C left `nvidia-smi` at 14,912 MiB free. Full test suite at that commit state:
 `Ran 380 tests … OK (skipped=118)`.
+
+## 19. Revision 3 — two clocks (2026-12-12)
+
+The first version had one 3 s HTTP timeout per call, taken from the moment the call left the pool. Measured on this
+machine with an 11K-token state and one 256x256 image (the operator's typical request): one call alone takes **2.9 s**
+(~1177 tok/s), and a request with three questions produced **502 in 6.1 s** and left all four children suspect,
+because each call's queueing time counted against its budget. The defect was the clock's attribution, not the pool's
+size.
+
+What changed (§3, §5, §8):
+
+* `LLAMACPP_REQUEST_TIMEOUT_S` is the per-call **compute** budget (default 10 s) and the only thing that judges a
+  child; `LLAMACPP_SERVE_TIMEOUT_S` (default 60 s) only answers 504 and never marks a child.
+* One call per child (a per-lane lock, matching `--parallel 1`) so the compute clock measures compute; one GPU permit
+  per computing child (`LLAMACPP_MAX_COMPUTE`, default 2) so a fixed budget stays honest — four concurrent children
+  only time-slice one GPU, making each slower at the same total throughput.
+* A cancelled call (the 504, or a client that gave up) cools its lane for one budget and keeps the GPU permit for that
+  residue; it is never suspect.
+* Pool children are built with `attempts=1`: a transport retry inside a fixed budget manufactures a suspect.
+
+Acceptance run on this machine (4 children, Q4_K_M, 16K context, `max_compute=2`; 11K-token state plus one image,
+`return_details` on):
+
+| request | wall | server `timing_ms.wall` | result |
+|---|---|---|---|
+| 1 question | 2.82 s | 2813 ms | 200 |
+| 3 questions | 8.35 s | 8352 ms | 200 (was 502 in 6.1 s under the old 3 s budget) |
+| 7 questions | 18.88 s | 18874 ms | 200 |
+| 2 x 7 questions + 1 x 1 question, all at once | block 40.6 s | 21.9–38.0 s per request | all 200 |
+
+`lane_moves` stayed 0 and `/pool/status` reported `live 4/4`, no suspect child, before and after — including the
+concurrent block that used to collapse the pool. The numbers say what the arithmetic said: a question costs ~2.7 s of
+this card's GPU, so 7 questions are ~19 s and 15 queued questions ~40 s. The pool does not make one GPU faster; it
+makes the wait bounded and the verdicts honest. A one-question request behind two 7-question requests waits its turn
+(40.6 s in the block above): that is FIFO on a saturated GPU, not a misconfiguration. Full suite after the change:
+`Ran 394 tests … OK (skipped=118)`. The two gate fixes are pinned by tests that fail when reverted: the backstop
+value one, and a cancellation test whose timing covers gh-90155's real loss window (verified by mutating `_take` to a
+bare `acquire` on Python 3.9.23, where that mutation wedges the semaphore and the test fails within a second).

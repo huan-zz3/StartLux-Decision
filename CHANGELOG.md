@@ -5,6 +5,12 @@
 First public release of the engine, for the StartLux-Decision v1.1 models (Instant and AutoThink) and the earlier v1
 models.
 
+- `--backend llamacpp-pool` now has two clocks: `LLAMACPP_REQUEST_TIMEOUT_S` (default 10 s) is the per-call compute
+  budget that judges a child and starts when the child actually computes, while `LLAMACPP_SERVE_TIMEOUT_S` (default
+  60 s) only answers 504 and never marks a child. `LLAMACPP_MAX_COMPUTE` (default 2) caps how many children compute at
+  once. A cancelled call (the 504 or a client that gave up) cools the child instead of judging it and keeps its GPU
+  permit for the cooldown residue; pool children are built with `attempts` fixed at 1. `cache_prompt:false` is now
+  documented as a bidirectional-correctness requirement, not parity with vLLM.
 - Decision server with the `/v1/systemone` request format (also served as `/v1/decisions`), typed questions
   (`choice`, `noul`, `score`) and a probability for every option.
 - AutoThink path: confidence gate, thought generation with a loop check, second read-out and mixture, with request

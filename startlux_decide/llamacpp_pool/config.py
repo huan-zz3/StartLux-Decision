@@ -25,6 +25,11 @@ because a free-text label that disagrees with the weights would lie in ``/pool/s
 ``load_config`` is pure: it never touches the disk, so tests can pin every rule with a mapping. The only disk access in
 this module is ``read_env_file``, which treats a missing file as "no values" (env-only configuration) and a non-UTF-8
 file as a configuration error.
+
+Two timeouts are not one: ``LLAMACPP_REQUEST_TIMEOUT_S`` is the per-call **compute** budget that judges a child (the
+clock starts when the child computes, not when the request arrives), while ``LLAMACPP_SERVE_TIMEOUT_S`` is the
+per-request budget that only decides between a 200 and a 504. ``LLAMACPP_MAX_COMPUTE`` caps how many children compute
+at once: the GPU is one device, so queueing is a decision, not an accident.
 """
 from __future__ import annotations
 
@@ -67,6 +72,7 @@ class PoolConfig:
     request_timeout_s: float
     serve_timeout_s: float
     attempts: int
+    max_compute: int
     restart_limit: int
     backoff_s: tuple[float, ...]
     probe_interval_s: float
@@ -134,9 +140,10 @@ def load_config(env: Mapping[str, str]) -> PoolConfig:
     max_procs = _number(env, "LLAMACPP_MAX_PROCS", 0, int, 0, None)
     vram_reserve_mb = _number(env, "LLAMACPP_VRAM_RESERVE_MB", 1024, int, 0, None)
     ready_timeout_s = _number(env, "LLAMACPP_READY_TIMEOUT_S", 90.0, float, 0, None, strict_min=True)
-    request_timeout_s = _number(env, "LLAMACPP_REQUEST_TIMEOUT_S", 180.0, float, 0, None, strict_min=True)
-    serve_timeout_s = _number(env, "LLAMACPP_SERVE_TIMEOUT_S", 600.0, float, 0, None, strict_min=True)
+    request_timeout_s = _number(env, "LLAMACPP_REQUEST_TIMEOUT_S", 10.0, float, 0, None, strict_min=True)
+    serve_timeout_s = _number(env, "LLAMACPP_SERVE_TIMEOUT_S", 60.0, float, 0, None, strict_min=True)
     attempts = _number(env, "LLAMACPP_ATTEMPTS", 1, int, 1, None)
+    max_compute = _number(env, "LLAMACPP_MAX_COMPUTE", 2, int, 1, None)
     restart_limit = _number(env, "LLAMACPP_RESTART_LIMIT", 3, int, 1, None)
     probe_interval_s = _number(env, "LLAMACPP_PROBE_INTERVAL_S", 15.0, float, 0, None)
     backoff_s = _backoff(env)
@@ -151,7 +158,8 @@ def load_config(env: Mapping[str, str]) -> PoolConfig:
                       binary=binary, gguf=gguf, mmproj=mmproj, quant=quant, ctx=ctx, batch=batch, gpu=gpu,
                       base_port=base_port, max_procs=max_procs, vram_reserve_mb=vram_reserve_mb,
                       ready_timeout_s=ready_timeout_s, request_timeout_s=request_timeout_s,
-                      serve_timeout_s=serve_timeout_s, attempts=attempts, restart_limit=restart_limit,
+                      serve_timeout_s=serve_timeout_s, attempts=attempts, max_compute=max_compute,
+                      restart_limit=restart_limit,
                       backoff_s=backoff_s, probe_interval_s=probe_interval_s, log_dir=log_dir, bidir=bidir)
 
 
