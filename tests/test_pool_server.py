@@ -3,10 +3,14 @@ GET /pool/status that is open without keys and 401 with them, and the decide_tim
 Retry-After while still writing the access and request logs. Needs aiohttp."""
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import shutil
+import socket
 import tempfile
+import time
 import unittest
 
 from startlux_decide.backends.fake import FakeBackend
@@ -18,6 +22,7 @@ from .test_pipeline import QUESTIONS, closing
 from .test_serving_files import KEY_A, replace_file
 
 try:
+    from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
 
     from startlux_decide.server import INFLIGHT, create_app
@@ -26,6 +31,11 @@ except ImportError:                       # the pure-logic suite runs without ai
 
 STATUS = {"quant": "Q8_0", "ctx": 16384, "size": 2, "live": 2, "processes": [{"port": 18081, "state": "live"}]}
 BODY = {"state": "charged twice", "questions": QUESTIONS}
+ACCESS_FIELDS = {"time", "request_id", "method", "route", "status", "total_ms", "client_ip", "key_id", "questions",
+                 "input_tokens", "thought_tokens", "wall_ms", "first_pass_sum_ms", "thought_span_ms",
+                 "after_thought_sum_ms"}
+REQUEST_FIELDS = {"time", "request_id", "route", "status", "total_ms", "client", "key_id", "body_bytes", "request",
+                  "response"}
 
 
 @unittest.skipUnless(TestClient is not None, "needs aiohttp")
@@ -132,6 +142,130 @@ class PoolStatusKeyedTest(PoolServerTest):
 class NoPoolStatusTest(PoolServerTest):
     async def test_route_absent_without_the_callable(self):
         self.assertEqual((await self.client.get("/pool/status")).status, 404)
+
+
+class BlockingBackend(FakeBackend):
+    """Reports when the first read-out starts, then waits for the configured delay."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.started = asyncio.Event()
+
+    async def readout(self, prompt, letter_ids, media=None):
+        self.started.set()
+        return await super().readout(prompt, letter_ids, media)
+
+
+class RecordSink(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def read_jsonl(path: str) -> list:
+    """Complete JSON lines of a log file; a half-written trailing line is ignored until the next poll."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            break
+    return out
+
+
+@unittest.skipUnless(TestClient is not None, "needs aiohttp")
+class ClientDisconnectTest(unittest.IsolatedAsyncioTestCase):
+    """A client that closes its socket mid-inference must cancel the handler at once (as ``serve`` runs it, with
+    ``handler_cancellation=True``), free the in-flight slot and still leave a 499 in both logs."""
+
+    delay = 10.0                # far longer than the test waits: cancellation must be what ends the request
+    max_inflight = 2
+
+    async def asyncSetUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.folder = make_folder()
+        self.log_path = os.path.join(self.dir, "access.jsonl")
+        self.content_dir = os.path.join(self.dir, "requests")
+        self.backend = BlockingBackend(script=closing, delay=self.delay)
+        options = ServeOptions(max_inflight=self.max_inflight, access_log=AccessLog(self.log_path),
+                               request_log=RequestLog(self.content_dir))
+        self.app = create_app(load_model_folder(self.folder), self.backend, "test-model", options=options)
+        self.sink = RecordSink()
+        logger = logging.getLogger("startlux_decide.server")
+        logger.addHandler(self.sink)
+        self.addCleanup(logger.removeHandler, self.sink)
+        self.runner = web.AppRunner(self.app, handler_cancellation=True, shutdown_timeout=1.0)
+        await self.runner.setup()
+        self.port = free_port()
+        self.site = web.TCPSite(self.runner, "127.0.0.1", self.port)
+        await self.site.start()
+
+    async def asyncTearDown(self):
+        await self.runner.cleanup()
+        shutil.rmtree(self.dir, ignore_errors=True)
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def request_lines(self) -> list:
+        if not os.path.isdir(self.content_dir):
+            return []
+        out = []
+        for name in sorted(os.listdir(self.content_dir)):
+            if name.startswith("requests-") and name.endswith(".jsonl"):
+                out += read_jsonl(os.path.join(self.content_dir, name))
+        return out
+
+    async def wait_for_logs(self, timeout: float = 5.0):
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
+            access, requests = read_jsonl(self.log_path), self.request_lines()
+            if access and requests:
+                return access, requests
+            await asyncio.sleep(0.02)
+        self.fail(f"disconnect logs did not appear within {timeout}s")
+
+    async def test_disconnect_cancels_handler_and_logs_499(self):
+        t0 = time.perf_counter()
+        _reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        payload = json.dumps(BODY).encode()
+        writer.write(b"POST /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: " + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
+        await writer.drain()
+        await asyncio.wait_for(self.backend.started.wait(), 5.0)
+        self.assertEqual(self.app[INFLIGHT].count, 1)
+        writer.close()
+        await writer.wait_closed()
+        access, requests = await self.wait_for_logs()
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, self.delay / 2)            # cancelled at once, not after the engine delay
+        self.assertEqual(self.app[INFLIGHT].count, 0)      # the guard released the slot on the way out
+        self.assertEqual(len(access), 1)
+        self.assertEqual(access[0]["status"], 499)
+        self.assertEqual(set(access[0]), ACCESS_FIELDS)     # same fields as any ordinary access line
+        self.assertEqual(access[0]["route"], "/v1/systemone")
+        self.assertEqual(len(requests), 1)
+        line = requests[0]
+        self.assertEqual(line["status"], 499)
+        self.assertIs(line["cancelled"], True)
+        self.assertIsNone(line["response"])
+        self.assertEqual(line["request"], BODY)             # the body had been read; it is kept as it was
+        self.assertEqual(set(line), REQUEST_FIELDS | {"cancelled"})
+        self.assertFalse(any("CancelledError" in r.getMessage() for r in self.sink.records))
 
 
 if __name__ == "__main__":

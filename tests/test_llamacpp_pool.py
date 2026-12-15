@@ -316,13 +316,15 @@ class FakeChild:
     """A transport per lane. It answers /props for `start()`, /completion for a read-out, and can fail either way.
 
     ``delay`` makes a completion take time (the pool's concurrency and timeout tests need it) and ``flight`` is a shared
-    ``{"now", "max"}`` counter so a test can observe how many children computed at the same instant.
+    ``{"now", "max"}`` counter so a test can observe how many children computed at the same instant. ``residue`` is how
+    long a cancelled call still holds the GPU, simulating a child that stops some time after the connection closes.
     """
 
     def __init__(self, ctx=CTX, flight=None):
         self.calls = []
         self.fail = None                                     # None | "error" | "request"
         self.delay = 0.0
+        self.residue = 0.0
         self.flight = flight if flight is not None else {"now": 0, "max": 0}
         self.props = {"default_generation_settings": {"n_ctx": ctx}, "modalities": {"vision": True},
                       "media_marker": "<__media__>", "mtmd_prompt_whole_when_non_causal": True}
@@ -337,14 +339,24 @@ class FakeChild:
             raise BackendRequestError("the prompt is longer than the context")
         self.flight["now"] += 1
         self.flight["max"] = max(self.flight["max"], self.flight["now"])
+        released = False
         try:
             if self.delay:
                 await asyncio.sleep(self.delay)
             ids = [t for t, _ in (body.get("logit_bias") or [])] or LETTERS
             return {"content": "A", "completion_probabilities": [{"id": ids[0], "top_probs":
                     [{"id": t, "token": "x", "prob": 1.0 / len(ids)} for t in ids]}]}
+        except asyncio.CancelledError:
+            if self.residue:
+                asyncio.get_running_loop().call_later(self.residue, self._leave)
+                released = True
+            raise
         finally:
-            self.flight["now"] -= 1
+            if not released:
+                self._leave()
+
+    def _leave(self):
+        self.flight["now"] -= 1
 
     def completions(self):
         return [(url, body) for url, body in self.calls if url.endswith("/completion")]
@@ -480,14 +492,16 @@ class LaneTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(first.readout("ab", LETTERS), second.readout("cd", LETTERS))
         self.assertEqual(children[18081].flight["max"], 1, "one permit serializes both children")
 
-    async def test_cancelled_call_cools_without_judging(self):
-        pool, handles, children = self.pool(2, request_timeout_s=0.05, max_compute=1)
+    async def test_cancelled_call_releases_permit_without_judging(self):
+        pool, handles, children = self.pool(2, max_compute=1)
         await pool.start()
         lane = pool.lane()                                       # child 0
-        children[18081].delay = 5.0
+        child = children[18081]
+        child.delay = 5.0
+        child.residue = 0.5                                      # the child keeps computing briefly after the disconnect
         task = asyncio.create_task(lane.readout("ab", LETTERS))
         for _ in range(200):
-            if children[18081].flight["now"] > 0:
+            if child.flight["now"] > 0:
                 break
             await asyncio.sleep(0.001)
         task.cancel()
@@ -497,12 +511,56 @@ class LaneTest(unittest.IsolatedAsyncioTestCase):
                          "a cancel is the caller giving up, not the child failing")
         self.assertEqual(pool.status()["live"], 2)
         self.assertEqual(pool.lane_moves, 0)
-        self.assertEqual(pool.lane().backend.url, "http://127.0.0.1:18082", "a cooling child is not preferred")
-        children[18081].delay = 0.0
+        self.assertEqual(child.flight["now"], 1, "the fake child still holds its cancelled flight")
+        self.assertEqual(pool.lane().backend.url, "http://127.0.0.1:18082", "cancellation must not cool the lane")
+        child.delay = 0.0
         started = asyncio.get_running_loop().time()
-        await lane.readout("cd", LETTERS)                        # waits for the deferred permit release
+        await lane.readout("cd", LETTERS)                        # lock and permit were returned at cancel time
         elapsed = asyncio.get_running_loop().time() - started
-        self.assertGreaterEqual(elapsed, 0.03, "the GPU permit is held for the cooldown residue")
+        self.assertLess(elapsed, child.residue, "the pool must not wait out the upstream stop residue")
+        self.assertEqual(pool.lane_moves, 0)
+
+    async def test_cancel_while_waiting_for_lane_lock_is_clean(self):
+        pool, handles, children = self.pool(1)
+        await pool.start()
+        first, second = pool.lane(), pool.lane()
+        children[18081].delay = 0.3
+        running = asyncio.create_task(first.readout("ab", LETTERS))
+        for _ in range(200):
+            if children[18081].flight["now"] > 0:
+                break
+            await asyncio.sleep(0.001)
+        waiting = asyncio.create_task(second.readout("cd", LETTERS))
+        await asyncio.sleep(0.02)                                # let it block on the lane lock
+        waiting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiting
+        self.assertEqual(len(await running), 2)
+        children[18081].delay = 0.0
+        self.assertEqual(len(await second.readout("ef", LETTERS)), 2, "the lane lock was released")
+        self.assertFalse(pool.status()["processes"][0]["suspect"])
+        self.assertEqual(pool.lane_moves, 0)
+
+    async def test_cancel_while_waiting_for_gpu_permit_is_clean(self):
+        pool, handles, children = self.pool(2, max_compute=1)
+        await pool.start()
+        holder, waiter = pool.lane(), pool.lane()                # child 0 holds the only permit, child 1 queues
+        children[18081].delay = 0.3
+        holding = asyncio.create_task(holder.readout("ab", LETTERS))
+        for _ in range(200):
+            if children[18081].flight["now"] > 0:
+                break
+            await asyncio.sleep(0.001)
+        blocked = asyncio.create_task(waiter.readout("cd", LETTERS))
+        await asyncio.sleep(0.02)                                # let it block on _take(slots)
+        blocked.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await blocked
+        self.assertFalse(pool._lanes[1].lock.locked(), "the cancelled waiter released its lane lock")
+        self.assertEqual(len(await holding), 2)
+        self.assertEqual(len(await waiter.readout("ef", LETTERS)), 2, "the GPU permit was not leaked")
+        self.assertFalse(pool.status()["processes"][1]["suspect"])
+        self.assertEqual(pool.lane_moves, 0)
 
     async def test_take_hands_a_cancelled_waiters_slot_on(self):
         """A waiter cancelled *while the permit is still held* is popped cleanly on the 3.9 floor, not a lost wakeup.
@@ -538,11 +596,11 @@ class LaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(waiter.cancelled())
         await asyncio.wait_for(_take(sem), 1)                # a lost wakeup wedges here; fail in a second, do not hang
 
-    async def test_transport_backstop_covers_two_budgets(self):
+    async def test_transport_backstop_matches_compute_budget(self):
         pool, handles, children = self.pool(1)
         await pool.start()
         # No public accessor for a lane's built backend; the convention allows a private touch where none exists.
-        self.assertEqual(pool._lanes[0].backend.timeout, 2 * pool.config.request_timeout_s + TRANSPORT_GRACE)
+        self.assertEqual(pool._lanes[0].backend.timeout, pool.config.request_timeout_s + TRANSPORT_GRACE)
 
     async def test_compute_timeout_marks_suspect_and_moves(self):
         pool, handles, children = self.pool(2, request_timeout_s=0.05)

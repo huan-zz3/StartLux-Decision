@@ -161,14 +161,16 @@ around it. The exact rule:
   Knock-out group reads (`pipeline.py:324`) of one question share its lane, so they now run **one after another** on
   that child (`N x per call` instead of `max`); each failed read still moves independently, so one dying child can
   count several `lane_moves` for one question, and after the move the same question stays pinned to the new child.
-* **Cancellation is not a verdict.** The 504 cancels the in-flight calls, but llama.cpp does not stop computing when
-  the socket closes. The pool therefore sets that lane's `cooling_until = started_at + budget`, keeps its GPU permit
-  until the residue has passed (the deferred release is what keeps "two computing" honest), and does **not** mark it
-  suspect. `lane()` prefers a child past its cooldown and, when every live child is cooling, picks the one that frees
-  first: cooling is a preference, never a refusal. A pinned question cannot be re-picked, so `_call` extends that
-  attempt's budget by the known residue (`cooling_until - now`) instead of charging the leftover to the new call. Two
-  concurrent calls on one `PoolLane` may write back a stale `_index` (the pointer is read before the lock); it is
-  benign, because each attempt re-checks `suspect`/`alive()` before using the child.
+* **Cancellation stops the child and is not a verdict.** `serve` runs with aiohttp's `handler_cancellation=True`, so
+  a client disconnect cancels the request handler; the 504 budget cancels it too. `_gather` cancels the question
+  tasks and each in-flight lane call, and its aiohttp request closes the TCP connection to llama-server. llama-server
+  sees the closed socket (`req.is_connection_closed` -> `server_response_reader` destruction ->
+  `SERVER_TASK_TYPE_CANCEL`) and cancels its task. The pool therefore releases the lane lock and the GPU permit
+  immediately, keeps no cooldown, and does **not** mark the child suspect (no `lane_moves`). The accepted failure mode
+  is a delayed upstream cancel: a new call queued behind the residue can spend its own compute budget and be marked
+  suspect; the transport backstop is `request_timeout_s + TRANSPORT_GRACE`. Two concurrent calls on one `PoolLane` may
+  write back a stale `_index` (the pointer is read before the lock); it is benign, because each attempt re-checks
+  `suspect`/`alive()` before using the child.
 
 This is safe only because Instant folders never generate: `cmd_serve` refuses a thinking mode on an Instant folder
 (`cli.py:196`) and the pipeline refuses it per request (`pipeline.py:245-246`), so only `readout` runs. If this pool
@@ -228,17 +230,21 @@ Four edits — three in code, all small and additive, plus documentation:
 
 Why the timeout sits around `decider.decide` only, and what cancellation does:
 
-* `_envelope` (`server.py:73-95`) writes the access and request logs *after* the handler returns, so the timing and
-  the 504 status line up either way; the middleware needs no change.
-* `_guard`'s `finally` (`server.py:168-172`) decrements `max_inflight` on the way out — cancellation included; the
+* `_envelope` (`server.py:92-122`) writes the access and request logs *after* the handler returns, so the timing and
+  the 504 status line up either way. On the cancellation raised by a client disconnect it writes an access-log line
+  with status 499 (the same fields as any other line) and, for a decision POST, a request-log line with status 499,
+  `"response": null` and `"cancelled": true` (the parsed body is kept when there is one), then re-raises; no response
+  or traceback is produced. `serve` starts the app with `handler_cancellation=True` (`cli.py`), so a client that
+  closes its connection cancels the handler (the body read stays aiohttp's job).
+* `_guard`'s `finally` (`server.py:186-207`) decrements `max_inflight` on the way out — cancellation included; the
   accounting is safe.
 * On timeout, `wait_for` cancels the `decide` task; `_gather` (`pipeline.py:143-152`) cancels the question tasks,
-  which cancels the in-flight lane calls (their aiohttp requests close). The request-log record is written with
-  status 504 and no reply body (`request[_LOGGED]` was never set) — that is the correct, honest record.
-* One residual behaviour to accept and to verify at the acceptance run: llama-server may keep computing a
-  generation after the client disconnects, and with `--parallel 1` its one slot stays busy until the generation
-  ends (a thought can run for minutes). Requests routed to that child meanwhile queue behind it. If the acceptance
-  run shows a cancelled request does not free the child, note it here; no code fix is planned for this stage.
+  which cancels the in-flight lane calls (their aiohttp requests close the TCP connection to llama-server, which
+  cancels its task). The request-log record is written with status 504 and no reply body (`request[_LOGGED]` was never
+  set) — that is the correct, honest record.
+* A cancellation unwinding through the pool releases the child lock and GPU permit immediately and does not judge the
+  child (no suspect, no `lane_moves`); there is no cooldown residue (§3, §8). A client disconnect that races with the
+  504 budget or a graceful-shutdown cancellation is logged as 499; that attribution is accepted.
 
 ## 5. Configuration (`.env`)
 
@@ -429,8 +435,8 @@ acceptance run and are not asserted in code.
 | child wedged (listening, not answering) | invisible until a call times out on it (up to `LLAMACPP_REQUEST_TIMEOUT_S` of one caller's latency); then suspect + background probe (§3); back into the live set when a probe read-out passes | timeouts and `lane_moves` on its port |
 | restarted child | re-enters the live set only after the same readiness gate as at start-up (`/health` + `/props`, §6) | state back to `live` in `/pool/status` |
 | no live child, or every live child failed the call | `BackendError` → 502 ("every live child failed" / "pool has no live processes"); no request is answered by a dead or half-loaded child and none waits silently | 502 |
-| whole request exceeds `LLAMACPP_SERVE_TIMEOUT_S` | 504 with `Retry-After`; **no child is judged** — the request ran out of wall clock, which says nothing about a child. The cancelled calls leave their children computing (§3), so each lane cools for one compute budget | access log line |
-| a call is cancelled by the 504 or by the client | the lane's `cooling_until = started_at + budget`; its GPU permit is held until that residue has passed; not suspect, no `lane_moves`; `lane()` prefers another child meanwhile (§3) | request log line with 504; no suspect and no `lane_moves` |
+| whole request exceeds `LLAMACPP_SERVE_TIMEOUT_S` | 504 with `Retry-After`; **no child is judged** — the request ran out of wall clock, which says nothing about a child. Cancellation closes the upstream connection so llama-server stops the task; the pool releases its lock and GPU permit at once (§3) | access log line |
+| a call is cancelled by the 504 or by the client | the lane lock and GPU permit are released immediately; not suspect, no `lane_moves`, no cooldown; a client disconnect is logged as 499 (access log and request log with `"cancelled": true`) | 504 request log line, or 499 access/request lines for a client disconnect; no suspect and no `lane_moves` |
 | prompt longer than `LLAMACPP_CTX` | llama-server refuses; the request gets 422 with its reason | `BackendRequestError` path |
 | Ctrl-C during growth or serving | `pool.start()`'s own cleanup on any exception plus `cmd_serve`'s `finally`: SIGINT to every child, wait 5 s, SIGKILL the rest | nothing left on the GPU |
 
@@ -567,8 +573,9 @@ The existing suite must stay green (`python3 -m unittest -v`), and the new tests
    succeeds, `lane_moves` rises, and `/pool/status` shows the child excluded from the live set; `kill -CONT` then
    brings it back through the probe (state `live` again). Verification item on the real build: that the probe
    read-out actually detects a wedged slot, and how long the exclusion of a merely slow child lasts in practice.
-8. Cancel a long thought request (client disconnect) and immediately send a short request routed to the same child:
-   it answers promptly if llama-server frees the slot on disconnect — if not, note the residual behaviour in §4.
+8. Cancel a long request (client disconnect) and immediately send a short request routed to the same child: it
+   answers promptly because closing the upstream connection makes llama-server cancel the slot and the pool releases
+   its lock and GPU permit at once (§3).
 9. Restart with `LLAMACPP_QUANT=Q4_K_M`: more processes than Q8_0.
 10. Note the measured per-child VRAM (by PID), process counts, first-token latency and peak VRAM in this page.
 
@@ -587,8 +594,10 @@ The existing suite must stay green (`python3 -m unittest -v`), and the new tests
 * **Composition, decided** (§3): every lane wraps `LlamaCppBackend`, so the llama.cpp protocol has exactly one
   implementation. The consequence is accepted: this pool inherits that engine's behaviour and cannot diverge from it
   silently — which is the point.
-* **Cancelled requests may not free a child's slot** (§4): verify at the acceptance run before relying on
-  timeouts to unblock a saturated child.
+* **A delayed upstream cancel can hurt the next call**: the pool now trusts llama-server to cancel a task when the
+  connection closes and releases its lock and GPU permit immediately (§3). If a build delays that cancel, a call
+  queued behind the residue can exhaust its own compute budget and be marked suspect; the transport backstop is one
+  budget plus `TRANSPORT_GRACE`.
 * **A wedged child is invisible until a call hits it**: `/health` stays 200 while the one `--parallel 1` slot
   hangs, so up to one `LLAMACPP_REQUEST_TIMEOUT_S` of one caller's latency is spent finding out (§3, §8). Accepted
   at research stage; the visible symptom is timeouts and `lane_moves` on that port.
@@ -942,7 +951,7 @@ What changed (§3, §5, §8):
   per computing child (`LLAMACPP_MAX_COMPUTE`, default 2) so a fixed budget stays honest — four concurrent children
   only time-slice one GPU, making each slower at the same total throughput.
 * A cancelled call (the 504, or a client that gave up) cools its lane for one budget and keeps the GPU permit for that
-  residue; it is never suspect.
+  residue; it is never suspect (superseded by §20: cancellation now releases the lock and permit immediately).
 * Pool children are built with `attempts=1`: a transport retry inside a fixed budget manufactures a suspect.
 
 Acceptance run on this machine (4 children, Q4_K_M, 16K context, `max_compute=2`; 11K-token state plus one image,
@@ -963,3 +972,31 @@ makes the wait bounded and the verdicts honest. A one-question request behind tw
 `Ran 394 tests … OK (skipped=118)`. The two gate fixes are pinned by tests that fail when reverted: the backstop
 value one, and a cancellation test whose timing covers gh-90155's real loss window (verified by mutating `_take` to a
 bare `acquire` on Python 3.9.23, where that mutation wedges the semaphore and the test fails within a second).
+
+## 20. Revision 4 — a client disconnect stops the work (2026-12-15)
+
+A client that timed out and closed its connection used to leave the handler and the upstream generation running:
+`serve` did not run aiohttp with `handler_cancellation=True`, and the pool assumed a cancelled call left the child
+computing (the `cooling_until` / deferred-permit logic of §19). The GPU work was wasted and a `--parallel 1` child
+stayed occupied behind a request nobody would read.
+
+What changed (§3, §4, §8):
+
+* `serve` runs `web.run_app(..., handler_cancellation=True)` (`cli.py`), so a client disconnect cancels the request
+  handler and the cancellation unwinds through `wait_for`, `_gather`, the lane call and the aiohttp request to
+  llama-server. Its TCP connection closes; llama-server sees `req.is_connection_closed`, stops reading its response
+  reader and posts `SERVER_TASK_TYPE_CANCEL`.
+* `server.py`'s envelope logs a cancelled request as status 499 in the access log (same fields as any other line)
+  and, for a decision POST, in the request log with status 499, `"response": null` and `"cancelled": true`, then
+  re-raises. Ordinary request-log lines are unchanged (no `cancelled` field).
+* The pool drops `cooling_until`, its lane preference, the residue budget extension and the deferred permit release:
+  a cancelled call returns its lane lock and GPU permit immediately and is never suspect (no `lane_moves`). The
+  transport backstop is one compute budget plus `TRANSPORT_GRACE`.
+* The accepted failure mode is a delayed upstream cancel: if a llama-server build keeps computing past the next
+  call's start, a call queued behind the residue can exhaust its own compute budget and be marked suspect. The
+  acceptance check is §11 step 8: disconnect mid-request, then a short request on the same child answers promptly.
+
+Tests: `tests/test_pool_cli.py` pins the `handler_cancellation=True` argument, `tests/test_pool_server.py` closes a
+real TCP connection against an `AppRunner(handler_cancellation=True)` and checks the cancellation, the 499 lines and
+the released in-flight slot, and `tests/test_llamacpp_pool.py` pins cancellation at the lock, GPU-permit and compute
+wait points with no cooldown and no leaked permit.

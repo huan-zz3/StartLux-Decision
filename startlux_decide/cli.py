@@ -297,7 +297,7 @@ def cmd_serve(a: argparse.Namespace) -> int:
         app = create_app(folder, backend, name, defaults, max_budget, a.max_model_len, options, images,
                          pool_status=pool.status if pool is not None else None, decide_timeout=pool_timeout)
         scheme = "https" if tls else "http"
-        web.run_app(app, host=a.host, port=a.port, access_log=None, ssl_context=tls,
+        web.run_app(app, host=a.host, port=a.port, access_log=None, ssl_context=tls, handler_cancellation=True,
                     print=lambda _: logging.info("%s serving on %s://%s:%d/v1/systemone", name, scheme, a.host, a.port))
     finally:
         if servers:

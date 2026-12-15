@@ -45,26 +45,30 @@ uncontended fast path never notices).
 
 Every attempt body obeys three invariants: the child's ``lock`` is acquired first, then one GPU permit; both are
 acquired **outside** the timing, so the compute budget excludes the queue; and the permit is released before the lock
-(nested scopes), so no call holds a permit while blocked on a lock. A cancelled call (the 504 or the client gave up)
-does not judge the child — it schedules the permit's release after the residue the cancel did not actually reclaim, so
-the GPU stays honestly occupied for the work that is still running.
+(nested scopes), so no call holds a permit while blocked on a lock.
+
+Cancellation (a client disconnect or the server's 504) is the caller giving up, not the child failing. The closed TCP
+connection makes llama-server cancel the slot itself (``req.is_connection_closed`` -> ``server_response_reader``
+destruction -> ``SERVER_TASK_TYPE_CANCEL``), so the pool has no cooldown to reserve: a ``CancelledError`` unwinding
+from any wait point (the lock, the GPU permit or the backend call) releases whatever is already held immediately,
+returns the permit to the semaphore and the lock to the lane, and does not judge the child (no suspect, no lane move).
+The accepted failure mode is a delayed upstream cancel: if the child keeps computing past the next call's start, a
+queued call behind that residue can exhaust its own compute budget and be marked suspect. The transport backstop below
+bounds how long that residue can make an HTTP read hang.
 
 Both waits go through ``_take``: ``Lock.acquire``/``Semaphore.acquire`` lose a wakeup when the waiting task is cancelled
 on Python <= 3.10 (gh-90155, fixed only in 3.11), and this pool cancels a waiter on every 504, so on the 3.9 floor a
 504 storm could wedge a permit (value > 0, nobody able to pass). ``_take`` runs the wait in its own shielded task and
 hands a raced grant back, so the 3.12 deployment and the 3.9 floor behave the same.
 
-A cancelled call leaves ``cooling_until`` at ``started_at + request_timeout_s``. ``lane()`` prefers a child that is
-already past its cooldown; if every live child is cooling it still returns the one whose cooldown ends first, because
-cooling is a preference, never a refusal. ``lane()`` also raises ``NO_LIVE`` after ``close()`` (``_closed``), so a late
-question cannot be handed a lane whose children are stopping.
+``lane()`` raises ``NO_LIVE`` after ``close()`` (``_closed``), so a late question cannot be handed a lane whose children
+are stopping.
 
-Pool children are built with ``attempts=1`` and a transport timeout of ``2 * request_timeout_s + TRANSPORT_GRACE``: a
+Pool children are built with ``attempts=1`` and a transport timeout of ``request_timeout_s + TRANSPORT_GRACE``: a
 transport-level retry inside a fixed compute budget only burns the budget and manufactures a suspect, while the move
-chain already is the retry mechanism. An attempt can carry one extra budget for the cooling residue of a child that a
-cancelled call still holds (``request_timeout_s + residue``, ``residue <= request_timeout_s``), so the bound is two
-budgets plus the grace. The grace is a few seconds past that bound so a wedged HTTP read surfaces as a timeout the pool
-can judge, not as a call that outlives its own clock; only a call the pool's own clock has already judged can reach it.
+chain already is the retry mechanism. The transport timeout matches the pool's compute budget plus a few seconds of
+grace so a wedged HTTP read surfaces as a timeout the pool can judge, not as a call that outlives its own clock; only a
+call the pool's own clock has already judged can reach it.
 
 Two concurrent calls on one ``PoolLane`` may write a stale ``_index`` (the pointer is read before the lock); it is
 benign, because the suspect check at each attempt start skips a child that has died since.
@@ -94,7 +98,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-from time import monotonic
 
 from ..backends.base import Backend, BackendError, BackendRequestError
 from ..backends.llamacpp import LlamaCppBackend
@@ -104,7 +107,7 @@ from .config import PoolConfig
 from .runner import Runner
 
 NO_LIVE = "the pool has no live processes: every child is dead, suspect or restarting"
-TRANSPORT_GRACE = 5.0      # seconds past two compute budgets; a cooling-call residue can add one budget to an attempt
+TRANSPORT_GRACE = 5.0      # seconds past one compute budget: the HTTP read is a backstop for the pool's own timeout
 
 
 async def _take(primitive) -> None:
@@ -141,7 +144,6 @@ class _Lane:
         self.backend = backend
         self._suspect = False
         self.lock = asyncio.Lock()               # one call per child (--parallel 1); bound to the loop start() runs in
-        self.cooling_until = 0.0                 # monotonic seconds; > now means a cancelled call still holds the GPU
 
     @property
     def suspect(self) -> bool:
@@ -239,7 +241,7 @@ class LlamaCppPool(Backend):
                 url = f"http://127.0.0.1:{handle.port}"
                 transport = self._transport_factory(url) if self._transport_factory is not None else None
                 backend = LlamaCppBackend(url, self.tokenizer, self.bidirectional,
-                                          timeout=2 * self.config.request_timeout_s + TRANSPORT_GRACE,
+                                          timeout=self.config.request_timeout_s + TRANSPORT_GRACE,
                                           attempts=1, transport=transport)
                 await backend.start()
                 if backend.context_length != self.config.ctx:
@@ -291,16 +293,11 @@ class LlamaCppPool(Backend):
                 if not self._lanes[index].suspect and self._lanes[index].alive()]
         if not live:
             raise BackendError(NO_LIVE)
-        now = monotonic()
         for step in range(count):
             index = (self._next + step) % count
-            if index in live and self._lanes[index].cooling_until <= now:
+            if index in live:
                 self._next = (index + 1) % count
                 return PoolLane(self, index)
-        # Every live child is cooling: cooling is a preference, never a refusal, so pick the one that frees first.
-        index = min(live, key=lambda i: self._lanes[i].cooling_until)
-        self._next = (index + 1) % count
-        return PoolLane(self, index)
 
     async def _call(self, lane: PoolLane, method: str, *args, **kwargs):
         """One primitive over the bounded move chain (module docstring)."""
@@ -323,21 +320,11 @@ class LlamaCppPool(Backend):
                 try:
                     slots = self._slots
                     await _take(slots)               # GPU permits: cap how many children compute at once
-                    started_at, deferred = 0.0, 0.0
-                    budget = self.config.request_timeout_s + max(0.0, entry.cooling_until - monotonic())
                     try:
-                        started_at = monotonic()
-                        result = await asyncio.wait_for(getattr(entry.backend, method)(*args, **kwargs), budget)
-                    except asyncio.CancelledError:   # the 504 / client gave up: the child keeps computing
-                        if started_at:
-                            entry.cooling_until = started_at + self.config.request_timeout_s
-                            deferred = max(0.0, entry.cooling_until - monotonic())
-                        raise
+                        result = await asyncio.wait_for(getattr(entry.backend, method)(*args, **kwargs),
+                                                        self.config.request_timeout_s)
                     finally:
-                        if deferred > 0:             # the residue is still on the GPU: hold the permit honestly
-                            asyncio.get_running_loop().call_later(deferred, slots.release)
-                        else:
-                            slots.release()          # before the lock, released in the finally below
+                        slots.release()              # before the lock, released in the finally below
                 finally:
                     entry.lock.release()
             except BackendRequestError:

@@ -113,6 +113,12 @@ class ServeResolutionTest(unittest.TestCase):
         self.assertEqual(kwargs["pool_status"], pool.status)
         self.assertEqual(pool.closed, 1)
 
+    def test_run_app_cancels_handlers_when_the_client_disconnects(self):
+        self.env_file(pool_env())
+        os.chdir(self.tmp)
+        self.assertEqual(self.run_serve(), 0)
+        self.assertIs(self.run_app.call_args.kwargs["handler_cancellation"], True)
+
     # ------------------------------------------------------------------ 2. command line and environment win
     def test_explicit_options_and_the_environment_beat_the_file(self):
         self.env_file(pool_env(port="8091", SERVE_HOST="10.9.9.9"))

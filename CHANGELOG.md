@@ -8,9 +8,13 @@ models.
 - `--backend llamacpp-pool` now has two clocks: `LLAMACPP_REQUEST_TIMEOUT_S` (default 10 s) is the per-call compute
   budget that judges a child and starts when the child actually computes, while `LLAMACPP_SERVE_TIMEOUT_S` (default
   60 s) only answers 504 and never marks a child. `LLAMACPP_MAX_COMPUTE` (default 2) caps how many children compute at
-  once. A cancelled call (the 504 or a client that gave up) cools the child instead of judging it and keeps its GPU
-  permit for the cooldown residue; pool children are built with `attempts` fixed at 1. `cache_prompt:false` is now
+  once. A cancelled call (the 504 or a client that closed its connection) closes the upstream request so llama-server
+  stops its task; the pool releases its lane lock and GPU permit at once and does not judge the child (no suspect,
+  no lane move, no cooldown residue). Pool children are built with `attempts` fixed at 1. `cache_prompt:false` is now
   documented as a bidirectional-correctness requirement, not parity with vLLM.
+- `serve` now cancels a request handler when the client disconnects, so abandoned requests stop their inference and
+  free the GPU permit instead of running on. Such a request is logged with status 499 in the access log and, with
+  `--request-log`, as status 499 with `"response": null` and `"cancelled": true`.
 - llama.cpp image requests now send the client's raw bytes: the business process no longer decodes, resizes or
   re-encodes images (3 maps of 832×704: about 113 ms saved per request, upload down from 0.84 MB to 0.24 MB). The
   server interpolates the pixels, so the llama.cpp path is no longer pixel-identical to vLLM/transformers (option

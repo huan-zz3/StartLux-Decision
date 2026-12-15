@@ -146,12 +146,14 @@ prompt 对象）本来就在那里，并且有测试覆盖；把它们复制到�
   同一个问题的淘汰分组读（`pipeline.py:324`）共用它的泳道，所以现在在该子进程上**依次**执行
   （`N x 单次` 而不是 `max`）；每次失败的读仍然各自迁移，所以一个正在死亡的子进程可能为同一个问题累计多次
   `lane_moves`，迁移之后同一问题保持钉在新子进程上。
-* **取消不是判决。** 504 会取消在途调用，但 socket 关闭后 llama.cpp 仍会继续算。因此池只把该泳道记为
-  `cooling_until = started_at + budget`，把它的 GPU 许可扣到这段残余时间过去为止（延迟释放才是"两个在算"的
-  诚实记账），**不**标记 suspect。`lane()` 优先挑已过冷却的子进程；当所有存活子进程都在冷却时，挑最早解冻的那个：
-  冷却是偏好，绝不是拒绝。已钉选的问题无法重新挑道，所以 `_call` 把该次尝试的预算加上已知残余
-  （`cooling_until - now`），而不是把上一次的残留算到新调用头上。同一个 `PoolLane` 上的两个并发调用可能写回
-  过期的 `_index`（指针在拿锁之前读取）；这是良性的，因为每次尝试使用子进程前都会重新检查 `suspect`/`alive()`。
+* **取消会停掉子进程，且不是判决。** `serve` 以 aiohttp 的 `handler_cancellation=True` 运行，所以客户端断开
+  会取消请求 handler；504 预算也会取消它。`_gather` 取消各问题任务与在途泳道调用，它们的 aiohttp 请求关闭到
+  llama-server 的 TCP 连接；llama-server 看到连接关闭（`req.is_connection_closed` ->
+  `server_response_reader` 析构 -> `SERVER_TASK_TYPE_CANCEL`）并取消自己的任务。因此池立即释放泳道锁与 GPU
+  许可，不保留冷却，也**不**标记子进程 suspect（不增加 `lane_moves`）。接受的失败模式是上游取消延迟：排在
+  残余之后的新调用可能耗尽自己的计算预算并被标 suspect；传输后备超时为 `request_timeout_s +
+  TRANSPORT_GRACE`。同一个 `PoolLane` 上的两个并发调用可能写回过期的 `_index`（指针在拿锁之前读取）；这是良性
+  的，因为每次尝试使用子进程前都会重新检查 `suspect`/`alive()`。
 
 这只有在 Instant 目录从不生成的前提下才安全：`cmd_serve` 拒绝在 Instant 目录上启用思考模式（`cli.py:196`），
 pipeline 也按请求拒绝（`pipeline.py:245-246`），所以只有 `readout` 会运行。如果这个池哪天被指向一个思考目录，
@@ -202,15 +204,17 @@ pipeline 也按请求拒绝（`pipeline.py:245-246`），所以只有 `readout` 
 
 为什么超时只包住 `decider.decide`，以及取消做了什么：
 
-* `_envelope`（`server.py:73-95`）在 handler 返回**之后**写访问日志与请求日志，所以计时和 504 状态在两种情况下
-  都对得上；中间件无需改动。
-* `_guard` 的 `finally`（`server.py:168-172`）在退出时递减 `max_inflight` —— 取消也不例外；计数是安全的。
+* `_envelope`（`server.py:92-122`）在 handler 返回**之后**写访问日志与请求日志，所以计时和 504 状态在两种情况下
+  都对得上。客户端断开触发取消时，它先写一条 status 499 的访问日志（字段与其它行相同），对决策 POST 再写一条
+  status 499、`"response": null`、`"cancelled": true` 的请求日志（已解析的请求体保留），然后重新抛出；不产生
+  响应也不打印 traceback。`serve` 以 `handler_cancellation=True` 启动应用（`cli.py`），所以关闭连接的客户端会
+  取消 handler（请求体读取仍由 aiohttp 负责）。
+* `_guard` 的 `finally`（`server.py:186-207`）在退出时递减 `max_inflight` —— 取消也不例外；计数是安全的。
 * 超时时 `wait_for` 取消 `decide` 任务；`_gather`（`pipeline.py:143-152`）取消各问题任务，进而取消在途的泳道
-  调用（它们的 aiohttp 请求关闭）。请求日志以状态 504、无回复体记录（`request[_LOGGED]` 从未被设置）—— 这是
-  正确而诚实的记录。
-* 有一个残留行为需要接受并在验收运行中验证：客户端断开后 llama-server 可能继续计算一次生成，而在
-  `--parallel 1` 下它唯一的 slot 会一直占用到该生成结束（一次思考可能跑几分钟）。在此期间路由到该子进程的请求
-  会排在它后面。如果验收运行显示被取消的请求不会释放子进程，就记在这里；此阶段不计划修复代码。
+  调用（它们的 aiohttp 请求关闭到 llama-server 的 TCP 连接，llama-server 随之取消任务）。请求日志以状态 504、
+  无回复体记录（`request[_LOGGED]` 从未被设置）—— 这是正确而诚实的记录。
+* 取消沿池展开时立即释放子进程锁与 GPU 许可，不判决子进程（无 suspect、无 `lane_moves`）；不存在冷却残余
+  （§3、§8）。客户端断开与 504 预算或优雅停机取消竞态时也记为 499，这种归属是被接受的。
 
 ## 5. 配置（`.env`）
 
@@ -388,8 +392,8 @@ while max_procs == 0 or len(procs) < max_procs:
 | 子进程卡死（在监听，不应答） | 直到某次调用在它上面超时才暴露（最多一个调用方付出 `LLAMACPP_REQUEST_TIMEOUT_S` 延迟）；随后标 suspect + 后台探针（§3）；某次探针 read-out 通过后回到存活集合 | 其端口上的超时与 `lane_moves` |
 | 重启后的子进程 | 只有在通过与启动时相同的就绪门禁（`/health` + `/props`，§6）后才重新进入存活集合 | `/pool/status` 中状态回到 `live` |
 | 没有存活子进程，或每个存活子进程都调用失败 | `BackendError` → 502（"every live child failed" / "pool has no live processes"）；绝不由死掉或半加载的子进程应答请求，也没有任何请求在静默等待 | 502 |
-| 整个请求超过 `LLAMACPP_SERVE_TIMEOUT_S` | 504 带 `Retry-After`；**不判任何子进程** —— 请求只是耗尽了墙钟时间，这不说明某个子进程有病。被取消的调用会让子进程继续算（§3），所以每条泳道按一个计算预算冷却 | 访问日志行 |
-| 调用被 504 或客户端取消 | 泳道的 `cooling_until = started_at + budget`；它的 GPU 许可扣到这段残余过去为止；不是 suspect，也不增加 `lane_moves`；期间 `lane()` 优先挑别的子进程（§3） | 504 请求日志行；无 suspect、无 `lane_moves` |
+| 整个请求超过 `LLAMACPP_SERVE_TIMEOUT_S` | 504 带 `Retry-After`；**不判任何子进程** —— 请求只是耗尽了墙钟时间，这不说明某个子进程有病。取消会关闭上游连接，llama-server 随之停止任务；池立即释放锁与 GPU 许可（§3） | 访问日志行 |
+| 调用被 504 或客户端取消 | 立即释放泳道锁与 GPU 许可；不是 suspect，不增加 `lane_moves`，无冷却；客户端断连记 499（访问日志与带 `"cancelled": true` 的请求日志） | 504 请求日志行，或客户端断连的 499 访问/请求日志行；无 suspect、无 `lane_moves` |
 | prompt 长于 `LLAMACPP_CTX` | llama-server 拒绝；请求得到 422 与其原因 | `BackendRequestError` 路径 |
 | 增长或服务期间按下 Ctrl-C | `pool.start()` 对任何异常的自身清理，加上 `cmd_serve` 的 `finally`：向每个子进程发 SIGINT，等 5 s，其余的 SIGKILL | GPU 上不留下任何东西 |
 
@@ -514,8 +518,8 @@ S5 仅用标准库（runner 用 `urllib` 探测，与 `launch.py` 一样）；S3
    `/pool/status` 显示该子进程被排除出存活集合；随后 `kill -CONT` 通过探针把它带回来（状态重新 `live`）。真实
    构建上的验证项：探针 read-out 是否真能发现卡死的 slot，以及一个仅仅变慢的子进程被排除的时长在实践中是
    多久。
-8. 取消一个长思考请求（客户端断开），随即向路由到同一子进程的短请求发问：如果 llama-server 在断开时释放
-   slot，它会立刻应答 —— 否则把残留行为记进 §4。
+8. 取消一个长请求（客户端断开），随即向路由到同一子进程的短请求发问：因为关闭上游连接会让 llama-server 取消
+   slot、池立即释放锁与 GPU 许可（§3），它会很快应答。
 9. 用 `LLAMACPP_QUANT=Q4_K_M` 重启：进程数多于 Q8_0。
 10. 在本页记录实测的每子进程显存（按 PID）、进程数、首 token 延迟与峰值显存。
 
@@ -532,7 +536,9 @@ S5 仅用标准库（runner 用 `urllib` 探测，与 `launch.py` 一样）；S3
   （警告而不是拒绝），那是实现前就要做的决定。
 * **组合，已决定**（§3）：每条泳道都包住 `LlamaCppBackend`，所以 llama.cpp 协议只有一份实现。后果被接受：
   这个池继承那个引擎的行为，无法悄悄偏离 —— 这正是目的。
-* **被取消的请求可能不会释放子进程的 slot**（§4）：在依赖超时来解除饱和子进程之前，在验收运行中验证。
+* **上游取消延迟会伤害下一次调用**：池现在信任 llama-server 在连接关闭时取消任务，并立即释放锁与 GPU 许可
+  （§3）。如果某个构建延迟取消，排在残余后的调用可能耗尽自己的计算预算并被标 suspect；传输后备超时为一个预算
+  加 `TRANSPORT_GRACE`。
 * **卡死的子进程在被调用撞上之前不可见**：一个 `--parallel 1` slot 挂起时 `/health` 仍是 200，所以最多要花掉
   一个调用方 `LLAMACPP_REQUEST_TIMEOUT_S` 的延迟才能发现（§3、§8）。研究阶段接受；可见症状是该端口上的超时与
   `lane_moves`。
@@ -853,7 +859,7 @@ patch 0003 在真实图片调用上起了作用。Q4_K_M 的答案略有偏移�
 * 一个子进程同一时刻只算一个（每泳道一把锁，与 `--parallel 1` 对齐），计算时钟量的才是计算；每个在算的子进程
   占一个 GPU 许可（`LLAMACPP_MAX_COMPUTE`，默认 2），固定预算才诚实 —— 四个子进程同时算只是在一张 GPU 上
   时间片轮转，总吞吐不变、每个更慢。
-* 被取消的调用（504，或客户端放弃）让该泳道冷却一个预算，并把这期间的 GPU 许可扣住；它永远不是 suspect。
+* 被取消的调用（504，或客户端放弃）让该泳道冷却一个预算，并把这期间的 GPU 许可扣住；它永远不是 suspect（已由 §20 取代：现在取消会立即释放锁与许可）。
 * 池以 `attempts=1` 构建子进程：固定预算内的传输层重试只会凭空制造 suspect。
 
 本机验收（4 个子进程、Q4_K_M、16K 上下文、`max_compute=2`；11K token state 加一张图，开启 `return_details`）：
@@ -871,3 +877,26 @@ patch 0003 在真实图片调用上起了作用。Q4_K_M 的答案略有偏移�
 GPU 饱和时的先进先出，不是配置错误。改动后的完整测试：`Ran 394 tests … OK (skipped=118)`。两个门禁修复都有
 "回退即失败"的测试钉住：兜底值一条，以及一个时序覆盖 gh-90155 真实丢失窗口的取消测试（在 Python 3.9.23 上把
 `_take` 换成裸 `acquire` 会让信号量卡死，该测试 1 秒内失败）。
+
+## 20. 修订 4 —— 客户端断开就停止工作（2026-12-15）
+
+客户端超时并关闭连接后，过去 handler 与上游生成仍会继续：`serve` 没有以 aiohttp 的 `handler_cancellation=True`
+运行，池还假设被取消的调用会让子进程继续算（§19 的 `cooling_until` / 延迟许可逻辑）。这浪费 GPU 工作，并让
+`--parallel 1` 的子进程继续占着没人会读的请求。
+
+改动（§3、§4、§8）：
+
+* `serve` 以 `web.run_app(..., handler_cancellation=True)` 运行（`cli.py`），客户端断开就会取消请求 handler，
+  取消沿 `wait_for`、`_gather`、泳道调用和到 llama-server 的 aiohttp 请求传播。TCP 连接关闭；llama-server
+  看到 `req.is_connection_closed`，停止等待其响应 reader 并发出 `SERVER_TASK_TYPE_CANCEL`。
+* `server.py` 的 envelope 将取消的请求记为访问日志 status 499（字段与其它行相同）；对决策 POST 再记请求日志
+  status 499、`"response": null`、`"cancelled": true`，然后重新抛出。普通请求日志行不变（没有 `cancelled`
+  字段）。
+* 池删除 `cooling_until`、泳道偏好、残余预算扩展和延迟许可释放：被取消的调用立即归还泳道锁与 GPU 许可，永不
+  标 suspect（不增加 `lane_moves`）。传输后备超时为一个计算预算加 `TRANSPORT_GRACE`。
+* 接受的失败模式是上游取消延迟：如果某个 llama-server 构建在下一个调用开始后仍继续算，排在残余后的调用可能
+  耗尽自己的计算预算并被标 suspect。验收项是 §11 第 8 步：请求中途断开，再向同一子进程发短请求应很快应答。
+
+测试：`tests/test_pool_cli.py` 钉住 `handler_cancellation=True` 参数；`tests/test_pool_server.py` 对
+`AppRunner(handler_cancellation=True)` 关闭真实 TCP 连接，检查取消、499 日志与 inflight 归零；
+`tests/test_llamacpp_pool.py` 钉住锁等待点、GPU 许可等待点和计算中取消，无冷却、无许可泄漏。

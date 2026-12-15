@@ -98,7 +98,9 @@ OpenRouter's provider documentation:
 `route` is the matched route (null for unknown paths; query strings are never written). `client_ip` is the first
 `X-Forwarded-For` entry, else `X-Real-IP`, else the TCP peer. `key_id` names the key of the request (null without a
 bearer key; also given for keys that were refused). Token counts and timings are null for requests that did not reach
-the model (401, 429, 4xx before the questions were read). The file is kept open: rotate it with `copytruncate`
+the model (401, 429, 4xx before the questions were read) and for a client that closed its connection while the
+request was running: the server cancels that work and logs it with status 499 (the fields are the same as any other
+line). The file is kept open: rotate it with `copytruncate`
 (logrotate) or restart the server. The server's own log (stderr) has no request content either: errors carry the
 request id, the exception type and the stack, and engine failures their engine message. A 502 tells the client only
 the request id; a 500 the request id and the exception type.
@@ -116,7 +118,8 @@ status, adds one JSON line to `DIR/requests-YYYY-MM-DD.jsonl` (a new file every 
 | `key_id` | the key of the request (see API keys); the key itself is never written |
 | `body_bytes` | the body size the client declared |
 | `request` | the request body as parsed; each image replaced by `{"sha256", "mime", "bytes", "file"}`; `{"unparsed": ...}` (first 65,536 characters) for a body that is not JSON; null when the request was refused before its body was read (401, 429) |
-| `response` | the reply; for answered requests with every answer's details and its thought text, also when the request did not ask for them (the client still gets only what it asked for) |
+| `response` | the reply; for answered requests with every answer's details and its thought text, also when the request did not ask for them (the client still gets only what it asked for); null for a request cancelled by a client disconnect |
+| `cancelled` | `true` only when the client closed its connection while the handler was running (status 499); the field is absent on ordinary lines |
 
 Images are written once each to `DIR/images/<first 2 hex digits>/<sha256>.<ext>`. The directory is created with mode
 700 and every file with mode 600. A failed write is logged once and never fails the request. Nothing is deleted: plan

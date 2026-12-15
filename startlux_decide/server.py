@@ -21,6 +21,14 @@ request that runs over it is cancelled and answered 504 with ``Retry-After: 1``;
 budget. The cancellation unwinds through the pipeline, so the 504 is an ordinary return that the envelope, the
 access log and the request log all record.
 
+``serve`` runs the application with aiohttp's ``handler_cancellation=True``: when a client disconnects, aiohttp
+cancels the request handler, the ``asyncio.CancelledError`` unwinds through the pipeline, and the guard's
+``finally`` releases the in-flight slot. The envelope records such a cancellation as status 499 in the access log
+(same fields as any other line) and, for a decision POST, in the request log with ``"response": null`` and
+``"cancelled": true`` (the parsed request body is kept when there is one, otherwise ``"request": null``). It
+writes no response and no traceback, and re-raises the cancellation. A disconnect that races with the 504 budget
+or with a graceful-shutdown cancellation is also logged as 499; that attribution is acceptable.
+
 Every response carries an ``x-request-id`` header (the client's own when it sent a valid one) and the same value in
 ``x-typesafe-request-id``. Errors are {"error": message, "detail": [{"loc", "msg", "type"}]}: 401 without a valid key,
 422 for a request the server refuses (bad JSON, bad fields, a question the model cannot answer), 404 / 405 for unknown
@@ -87,8 +95,17 @@ async def _envelope(request: web.Request, handler: Callable) -> web.StreamRespon
     rid = request.headers.get("x-request-id", "")
     rid = rid if _REQUEST_ID.fullmatch(rid) else uuid.uuid4().hex
     request[_RID] = rid
+    options = request.app[OPTIONS]
     try:
         response = await handler(request)
+    except asyncio.CancelledError:
+        # The client went away (or shutdown/timeout cancelled us): no response, no traceback, but the logs still
+        # get a 499 line. The request log keeps the parsed body when there is one and never claims a response.
+        if options.access_log is not None:
+            options.access_log.write(_access_record(request, 499, t0))
+        if options.request_log is not None and request.method == "POST" and request.path in DECISION_PATHS:
+            options.request_log.write(_request_record(request, None, t0, options.request_log, cancelled=True))
+        raise
     except web.HTTPException as e:
         response = error(e.status, e.reason or "error", ["path"], "http_error")
     except Exception as e:                      # noqa: BLE001  (a 500 must still be JSON; the log gets no content)
@@ -97,7 +114,6 @@ async def _envelope(request: web.Request, handler: Callable) -> web.StreamRespon
         response = error(500, f"internal error ({type(e).__name__}); request id {rid}", ["server"], "internal_error")
     response.headers["x-request-id"] = rid
     response.headers["x-typesafe-request-id"] = rid
-    options = request.app[OPTIONS]
     if options.access_log is not None:
         options.access_log.write(_access_record(request, response.status, t0))
     if options.request_log is not None and request.method == "POST" and request.path in DECISION_PATHS:
@@ -120,27 +136,36 @@ def _access_record(request: web.Request, status: int, t0: float) -> dict:
             "thought_span_ms": timing.get("thought_span"), "after_thought_sum_ms": timing.get("after_thought_sum")}
 
 
-def _request_record(request: web.Request, response: web.StreamResponse, t0: float, content: RequestLog) -> dict:
+def _request_record(request: web.Request, response: web.StreamResponse | None, t0: float, content: RequestLog,
+                    cancelled: bool = False) -> dict:
     """The request log line of a decision request: who sent it with which key, what it sent (images as references to
     their stored files) and what came back (with details and thoughts, also when the request did not ask for them).
-    A request refused before its body was read (401, 429) has "request": null."""
+    A request refused before its body was read (401, 429) has "request": null. A client-cancelled request
+    (``cancelled=True``, ``response`` None) is logged as status 499 with "response": null and "cancelled": true;
+    ordinary lines keep their fields unchanged."""
     body = request.get(_BODY)
     if isinstance(body, dict) and isinstance(body.get("images"), list):
         try:
             body = {**body, "images": [content.image(v) for v in body["images"]]}
         except OSError as e:
             body = {**body, "images": {"not_stored": type(e).__name__, "count": len(body["images"])}}
-    reply = request.get(_LOGGED)
-    if reply is None and isinstance(getattr(response, "body", None), (bytes, bytearray)):
-        try:
-            reply = json.loads(response.body)
-        except ValueError:
-            reply = None
-    return {"time": utc_now(), "request_id": request[_RID], "route": request.path, "status": response.status,
-            "total_ms": round((time.perf_counter() - t0) * 1000, 3),
-            "client": client_address(request.remote, request.headers),
-            "key_id": key_id(request.headers.get("Authorization")), "body_bytes": request.content_length,
-            "request": body, "response": reply}
+    reply = None
+    if not cancelled:
+        reply = request.get(_LOGGED)
+        if reply is None and isinstance(getattr(response, "body", None), (bytes, bytearray)):
+            try:
+                reply = json.loads(response.body)
+            except ValueError:
+                reply = None
+    record = {"time": utc_now(), "request_id": request[_RID], "route": request.path,
+              "status": 499 if cancelled else response.status,
+              "total_ms": round((time.perf_counter() - t0) * 1000, 3),
+              "client": client_address(request.remote, request.headers),
+              "key_id": key_id(request.headers.get("Authorization")), "body_bytes": request.content_length,
+              "request": body, "response": reply}
+    if cancelled:
+        record["cancelled"] = True
+    return record
 
 
 def _as_requested(answers: dict, details: bool, thought_text: bool) -> dict:
